@@ -804,11 +804,11 @@ export default function NeuralMap() {
           }
         }
 
-        // Activate hover animation when team is focused (from TeamCards hover)
+        // Activate hover animation when session is focused (from SessionCards hover)
         // Single getState() snapshot per tick — cached on st for updateFrame + updateHoverState
         st._storeSnapshot = useGraph.getState();
-        const hasFocusedTeam = !!st._storeSnapshot.focusedTeam;
-        if (hasFocusedTeam && !hoverAnimating) hoverAnimating = true;
+        const hasFocused = !!st._storeSnapshot.focusedSession;
+        if (hasFocused && !hoverAnimating) hoverAnimating = true;
 
         if (hoverAnimating) {
           updateHoverState(st);
@@ -1328,114 +1328,119 @@ let hoverAnimating = false;
 function updateHoverState(st) {
   const hId = st._hoveredRef?.current;
   const neighbors = hId && st.adjacency?.[hId] ? st.adjacency[hId] : null;
+  const hoverStore = st._storeSnapshot || useGraph.getState();
+  const currentFocused = hoverStore.focusedSession;
   // Asymmetric easing: appearing = fast (0.15), disappearing = slow (0.05)
   let needsMore = false;
 
   // Find hovered node's directory for cluster highlighting
   const hoveredDir = hId ? st.nodeSprites.get(hId)?.node?.dir : null;
 
-  for (const [id, sprite] of st.nodeSprites) {
-    let targetAlpha;
-    if (!hId) {
-      targetAlpha = 1.0;
-    } else if (id === hId) {
-      targetAlpha = 1.0;
-    } else if (neighbors && neighbors.has(id)) {
-      targetAlpha = 0.85;
-    } else {
-      targetAlpha = 0.03;
+  // ── Session focus dimming: when a session card is hovered and no node is hovered ──
+  if (currentFocused && !hId) {
+    // Collect all nodes touched by this session (active nodes + last file + trails)
+    const sessionNodeIds = new Set();
+    if (st._activeNodesRef?.current) {
+      for (const [nodeId, act] of st._activeNodesRef.current) {
+        const actSid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
+        if (actSid === currentFocused || act.taskId === currentFocused
+            || act.taskId?.startsWith(currentFocused + ':')) {
+          sessionNodeIds.add(nodeId);
+        }
+      }
     }
-    const diff = targetAlpha - sprite.container.alpha;
-    if (Math.abs(diff) > 0.005) {
-      // Fast reveal (brightening), slow fade (dimming)
-      const speed = diff > 0 ? 0.15 : 0.05;
-      sprite.container.alpha += diff * speed;
-      needsMore = true;
-    } else {
-      sprite.container.alpha = targetAlpha;
+    if (st._workerLastFileRef?.current) {
+      // Check all worker entries that belong to the focused session
+      for (const [wId, nodeId] of st._workerLastFileRef.current) {
+        const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
+        if (wSid === currentFocused) sessionNodeIds.add(nodeId);
+      }
     }
-  }
+    if (st._workerTrailsRef?.current) {
+      for (const [wId, trail] of st._workerTrailsRef.current) {
+        const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
+        if (wSid === currentFocused) {
+          for (const entry of trail) sessionNodeIds.add(entry.nodeId || entry);
+        }
+      }
+    }
 
-  // Team focus dimming: when a team card is focused and no node is hovered
-  const hoverStore = st._storeSnapshot || useGraph.getState();
-  const focTeam = hoverStore.focusedTeam;
-  if (focTeam && !hId) {
-    const team = hoverStore.teams[focTeam];
-    if (team) {
-      const teamWorkers = new Set(team.workers || []);
-      // Collect all nodes touched by this team's workers
-      const teamNodeIds = new Set();
-      if (st._activeNodesRef?.current) {
-        for (const [nodeId, act] of st._activeNodesRef.current) {
-          if (teamWorkers.has(act.taskId)) teamNodeIds.add(nodeId);
-        }
-      }
-      // Include workerLastFile entries
-      if (st._workerLastFileRef?.current) {
-        for (const wId of teamWorkers) {
-          const lf = st._workerLastFileRef.current.get(wId);
-          if (lf) teamNodeIds.add(lf);
-        }
-      }
-      // Include all trail nodes (full trajectory history)
-      if (st._workerTrailsRef?.current) {
-        for (const wId of teamWorkers) {
-          const trail = st._workerTrailsRef.current.get(wId);
-          if (trail) for (const nid of trail) teamNodeIds.add(nid);
-        }
-      }
-      for (const [id, sprite] of st.nodeSprites) {
-        const isTeamNode = teamNodeIds.has(id);
-        // Deep dim for non-team nodes — nearly invisible
-        const targetAlpha = isTeamNode ? 1.0 : 0.015;
-        const diff = targetAlpha - sprite.container.alpha;
-        if (Math.abs(diff) > 0.005) {
-          const speed = diff > 0 ? 0.15 : 0.05;
-          sprite.container.alpha += diff * speed;
-          needsMore = true;
-        } else {
-          sprite.container.alpha = targetAlpha;
-        }
-        // Boost glow on team nodes during hover
-        if (isTeamNode && sprite.glow) {
-          sprite.glow.visible = true;
-          sprite.glow.tint = cssColorToHex(team.color || '#60a5fa');
-          sprite.glow.alpha = Math.max(sprite.glow.alpha, 0.25);
-          const boostScale = (sprite.nodeR * 2 + 20) / (st.sharedTextures?.texSize || 64);
-          sprite.glow.scale.set(boostScale);
-        }
-      }
-      // Dim edges during team focus (fast dim)
-      if (st.linkGfx) {
-        const edgeDiff = 0.08 - st.linkGfx.alpha;
-        if (Math.abs(edgeDiff) > 0.005) {
-          st.linkGfx.alpha += edgeDiff * 0.1;
-          needsMore = true;
-        }
-      }
-    }
-  } else if (!hId && st.linkGfx && st.linkGfx.alpha < 0.95) {
-    // Restore edge alpha (slow restore) — only if no session focus
-    if (!currentFocused) {
-      st.linkGfx.alpha += (1.0 - st.linkGfx.alpha) * 0.04;
-      if (Math.abs(1.0 - st.linkGfx.alpha) > 0.005) needsMore = true;
-    }
-  }
+    const sessionInfo = hoverStore.sessions?.get?.(currentFocused);
+    const sessionColor = sessionInfo?.color || '#60a5fa';
 
-  // ── Session focus: dim links + cluster labels ──
-  if (currentFocused && st.linkGfx) {
-    const targetLinkAlpha = 0.05;
-    st.linkGfx.alpha += (targetLinkAlpha - st.linkGfx.alpha) * 0.12;
-  } else if (!currentFocused && !hId && st.linkGfx && st.linkGfx.alpha < 0.2) {
-    st.linkGfx.alpha += (1.0 - st.linkGfx.alpha) * 0.06;
+    for (const [id, sprite] of st.nodeSprites) {
+      const isSessionNode = sessionNodeIds.has(id);
+      const targetAlpha = isSessionNode ? 1.0 : 0.015;
+      const diff = targetAlpha - sprite.container.alpha;
+      if (Math.abs(diff) > 0.005) {
+        const speed = diff > 0 ? 0.15 : 0.05;
+        sprite.container.alpha += diff * speed;
+        needsMore = true;
+      } else {
+        sprite.container.alpha = targetAlpha;
+      }
+      // Boost glow on session nodes during hover
+      if (isSessionNode && sprite.glow) {
+        sprite.glow.visible = true;
+        sprite.glow.tint = cssColorToHex(sessionColor);
+        sprite.glow.alpha = Math.max(sprite.glow.alpha, 0.25);
+        const boostScale = (sprite.nodeR * 2 + 20) / (st.sharedTextures?.texSize || 64);
+        sprite.glow.scale.set(boostScale);
+      }
+    }
+
+    // Dim edges during session focus
+    if (st.linkGfx) {
+      const targetLinkAlpha = 0.05;
+      const edgeDiff = targetLinkAlpha - st.linkGfx.alpha;
+      if (Math.abs(edgeDiff) > 0.005) {
+        st.linkGfx.alpha += edgeDiff * 0.12;
+        needsMore = true;
+      }
+    }
+  } else {
+    // No session focus — node hover dimming or restore to normal
+    for (const [id, sprite] of st.nodeSprites) {
+      let targetAlpha;
+      if (!hId) {
+        targetAlpha = 1.0;
+      } else if (id === hId) {
+        targetAlpha = 1.0;
+      } else if (neighbors && neighbors.has(id)) {
+        targetAlpha = 0.85;
+      } else {
+        targetAlpha = 0.03;
+      }
+      const diff = targetAlpha - sprite.container.alpha;
+      if (Math.abs(diff) > 0.005) {
+        const speed = diff > 0 ? 0.15 : 0.05;
+        sprite.container.alpha += diff * speed;
+        needsMore = true;
+      } else {
+        sprite.container.alpha = targetAlpha;
+      }
+    }
+
+    // Restore edge alpha when no focus and no hover
+    if (!hId && st.linkGfx) {
+      const edgeDiff = 1.0 - st.linkGfx.alpha;
+      if (Math.abs(edgeDiff) > 0.005) {
+        st.linkGfx.alpha += edgeDiff * 0.04;
+        needsMore = true;
+      } else {
+        st.linkGfx.alpha = 1.0;
+      }
+    }
   }
 
   // Highlight cluster labels: hovered node's cluster stays bright, others dim
   if (st.clusterLabels) {
     for (const [dir, lbl] of st.clusterLabels) {
       let targetLblAlpha;
-      if (!hId) {
+      if (!hId && !currentFocused) {
         targetLblAlpha = lbl._baseAlpha || 0.35; // restore natural
+      } else if (currentFocused && !hId) {
+        targetLblAlpha = 0.05; // dim during session focus
       } else if (hoveredDir && (dir === hoveredDir || hoveredDir.startsWith(dir + '/'))) {
         targetLblAlpha = 0.7; // Strong highlight for hovered cluster
       } else {
@@ -1444,7 +1449,12 @@ function updateHoverState(st) {
       // Store base alpha for restoration
       if (lbl._baseAlpha == null) lbl._baseAlpha = lbl.alpha;
       const lblDiff = targetLblAlpha - lbl.alpha;
-      lbl.alpha += lblDiff * (lblDiff > 0 ? 0.12 : 0.04);
+      if (Math.abs(lblDiff) > 0.005) {
+        lbl.alpha += lblDiff * (lblDiff > 0 ? 0.12 : 0.04);
+        needsMore = true;
+      } else {
+        lbl.alpha = targetLblAlpha;
+      }
     }
   }
 
