@@ -31,6 +31,7 @@ export interface GraphNode {
   ext: string;        // file extension
   size: number;       // bytes
   type: string;       // language type (js, ts, py, swift, etc.)
+  inDegree?: number;  // number of files that import this file
   // d3-force computed
   x?: number;
   y?: number;

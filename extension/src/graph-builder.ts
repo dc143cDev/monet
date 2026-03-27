@@ -282,6 +282,15 @@ export function buildProjectGraph(projectPath: string): GraphData {
     }
   }
 
+  // Compute inDegree (how many files import this file)
+  const inDegreeMap = new Map<string, number>();
+  for (const edge of edges) {
+    inDegreeMap.set(edge.target, (inDegreeMap.get(edge.target) || 0) + 1);
+  }
+  for (const node of nodes) {
+    (node as any).inDegree = inDegreeMap.get(node.id) || 0;
+  }
+
   const clusterMap = new Map<string, GraphCluster>();
   for (const file of files) {
     const dir = file.dir || '(root)';
