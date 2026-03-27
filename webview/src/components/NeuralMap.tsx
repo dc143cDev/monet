@@ -389,6 +389,7 @@ export default function NeuralMap() {
   const containerRef = useRef(null);
   const [selectedNode, setSelectedNode] = useState(null);
   const [tooltip, setTooltip] = useState(null);
+  const [contextMenu, setContextMenu] = useState(null);
 
   // Activity tracking refs
   const activeNodes = useRef(new Map());
@@ -565,15 +566,67 @@ export default function NeuralMap() {
         resolvedNodes.length, color,
         workerColorMap.current.has(activity.taskId) ? 'HIT' : 'MISS');
 
-      // Detect new files not in graph → schedule graph re-fetch (debounced 5s)
+      // Detect new files not in graph → insert node immediately with visual emphasis
       if ((activity.action === 'persisted' || activity.action === 'write') && rawFiles.length > 0) {
-        const hasUnknown = rawFiles.some(f => !st.nodeSprites?.has(f));
-        if (hasUnknown && !graphRefreshTimer.current) {
-          graphRefreshTimer.current = setTimeout(() => {
-            graphRefreshTimer.current = null;
-            postToExtension({ type: 'request-graph' });
-            lastProcessedTimestamp.current = 0;
-          }, 5000);
+        for (const f of rawFiles) {
+          if (f === '_root' || !f || st.nodeSprites?.has(f)) continue;
+          // Build a lightweight node object
+          const parts = f.split('/');
+          const name = parts[parts.length - 1];
+          const dir = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+          const ext = name.includes('.') ? '.' + name.split('.').pop().toLowerCase() : '';
+          const newNode = { id: f, name, dir, ext, size: 100, type: 'other', x: 0, y: 0, vx: 0, vy: 0 };
+
+          // Position near sibling nodes in the same directory
+          let anchorX = 0, anchorY = 0, found = false;
+          for (const [nid, sp] of st.nodeSprites) {
+            if (sp.node.dir === dir) {
+              anchorX = sp.node.x || 0;
+              anchorY = sp.node.y || 0;
+              found = true;
+              break;
+            }
+          }
+          newNode.x = anchorX + (Math.random() - 0.5) * 30;
+          newNode.y = anchorY + (Math.random() - 0.5) * 30;
+
+          // Add to simulation
+          st.nodes.push(newNode);
+          if (st.nodeLayer) addNodeSprite(st, newNode, st.nodeLayer);
+
+          // Add directory link to nearest sibling
+          if (found) {
+            for (const [nid, sp] of st.nodeSprites) {
+              if (sp.node.dir === dir && nid !== f) {
+                st.links.push({ source: nid, target: newNode, _type: 'directory' });
+                break;
+              }
+            }
+          }
+
+          // Restart simulation briefly so the node settles
+          if (st.simulation) {
+            st.simulation.nodes(st.nodes);
+            st.simulation.force('link')?.links(st.links);
+            st.simulation.alpha(0.3).restart();
+          }
+
+          // Entrance ripple for new node — use session color
+          ripples.current.push({ nodeId: f, color, startTime: Date.now(), maxRadius: 35 });
+
+          // Re-resolve so this activity animates on the new node
+          resolvedNodes.push(f);
+
+          // Update cluster groups
+          const clusterDir = dir || '_root';
+          const groups = dirGroups.current;
+          if (!groups[clusterDir]) {
+            groups[clusterDir] = { nodes: [newNode], depth: dir ? dir.split('/').length : 0 };
+          } else {
+            groups[clusterDir].nodes.push(newNode);
+          }
+          st._clustersDirty = true;
+          st._linksDirty = true;
         }
       }
 
@@ -1010,7 +1063,37 @@ export default function NeuralMap() {
         const my = e.clientY - cRect.top;
         const worldPos = world.toLocal({ x: mx, y: my });
         const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
-        if (!node) setSelectedNode(null);
+        if (!node) {
+          setSelectedNode(null);
+          setContextMenu(null);
+        }
+      });
+
+      // ── Double-click: open file in editor ──
+      app.canvas.addEventListener('dblclick', (e) => {
+        const cRect = app.canvas.getBoundingClientRect();
+        const mx = e.clientX - cRect.left;
+        const my = e.clientY - cRect.top;
+        const worldPos = world.toLocal({ x: mx, y: my });
+        const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
+        if (node) {
+          openFile(node.id);
+        }
+      });
+
+      // ── Right-click: context menu ──
+      app.canvas.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const cRect = app.canvas.getBoundingClientRect();
+        const mx = e.clientX - cRect.left;
+        const my = e.clientY - cRect.top;
+        const worldPos = world.toLocal({ x: mx, y: my });
+        const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
+        if (node) {
+          setContextMenu({ node, x: mx, y: my });
+        } else {
+          setContextMenu(null);
+        }
       });
 
       // Bridge mutable refs into stateRef for frame access
@@ -1460,6 +1543,32 @@ export default function NeuralMap() {
           </div>
         </div>
       )}
+
+      {contextMenu && (
+        <div className="node-context-menu" style={{
+          position: 'absolute',
+          left: contextMenu.x,
+          top: contextMenu.y,
+          zIndex: 200,
+        }} onClick={(e) => e.stopPropagation()}>
+          <button className="context-menu-item" onClick={() => {
+            openFile(contextMenu.node.id);
+            setContextMenu(null);
+          }}>Open File</button>
+          <button className="context-menu-item" onClick={() => {
+            navigator.clipboard.writeText(contextMenu.node.id);
+            setContextMenu(null);
+          }}>Copy Path</button>
+          <button className="context-menu-item" onClick={() => {
+            navigator.clipboard.writeText(contextMenu.node.dir || '');
+            setContextMenu(null);
+          }}>Copy Directory</button>
+          <button className="context-menu-item" onClick={() => {
+            navigator.clipboard.writeText(contextMenu.node.name);
+            setContextMenu(null);
+          }}>Copy Filename</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1507,16 +1616,10 @@ function createSharedTextures(app) {
 }
 
 // ── Build PIXI sprite objects for each node ──
-function buildNodeSprites(st, nodes, nodeLayer) {
-  st.nodeSprites.clear();
-
-  // Create shared textures (reused across all nodes — key optimization)
-  if (!st.sharedTextures) {
-    st.sharedTextures = createSharedTextures(st.app);
-  }
+// ── Create a single node sprite and register it ──
+function addNodeSprite(st, node, nodeLayer) {
   const { circleTexture, glowTexture, ringTexture, texSize } = st.sharedTextures;
-
-  for (const node of nodes) {
+  {
     const nodeR = getNodeRadius(node);
     const spriteScale = (nodeR * 2) / texSize;
     const container = new Container();
@@ -1602,6 +1705,16 @@ function buildNodeSprites(st, nodes, nodeLayer) {
       teamRing, rivalRing, commitRing, node, nodeR,
       _baseScale: spriteScale,
     });
+  }
+}
+
+function buildNodeSprites(st, nodes, nodeLayer) {
+  st.nodeSprites.clear();
+  if (!st.sharedTextures) {
+    st.sharedTextures = createSharedTextures(st.app);
+  }
+  for (const node of nodes) {
+    addNodeSprite(st, node, nodeLayer);
   }
 }
 
