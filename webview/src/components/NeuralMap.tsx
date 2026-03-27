@@ -253,6 +253,132 @@ function simpleHash(str) {
   return ((h & 0x7fffffff) % 1000) / 1000;
 }
 
+// ── Recursive cluster tree for hierarchical physics ──
+
+function buildClusterTree(nodes) {
+  const root = {
+    dir: '_root', label: '(root)', depth: 0,
+    parent: null, children: [], directNodes: [], allNodes: [],
+    anchorX: 0, anchorY: 0, anchorRadius: 0,
+  };
+  const dirMap = new Map();
+  dirMap.set('_root', root);
+
+  function ensureDir(dirPath) {
+    if (dirMap.has(dirPath)) return dirMap.get(dirPath);
+    const parts = dirPath.split('/');
+    const parentPath = parts.length > 1 ? parts.slice(0, -1).join('/') : '_root';
+    const parent = ensureDir(parentPath);
+    const cluster = {
+      dir: dirPath,
+      label: parts[parts.length - 1],
+      depth: parts.length,
+      parent,
+      children: [],
+      directNodes: [],
+      allNodes: [],
+      anchorX: 0, anchorY: 0, anchorRadius: 0,
+    };
+    parent.children.push(cluster);
+    dirMap.set(dirPath, cluster);
+    return cluster;
+  }
+
+  for (const node of nodes) {
+    const dir = node.dir || '_root';
+    const cluster = ensureDir(dir);
+    cluster.directNodes.push(node);
+  }
+
+  function computeAllNodes(cluster) {
+    cluster.allNodes = [...cluster.directNodes];
+    for (const child of cluster.children) {
+      computeAllNodes(child);
+      cluster.allNodes.push(...child.allNodes);
+    }
+  }
+  computeAllNodes(root);
+
+  // Bottom-up collapse: clusters with < 2 total nodes merge into parent
+  function collapseSmall(cluster) {
+    for (const child of [...cluster.children]) collapseSmall(child);
+    if (cluster.parent && cluster.allNodes.length < 2) {
+      cluster.parent.directNodes.push(...cluster.directNodes);
+      for (const child of cluster.children) {
+        child.parent = cluster.parent;
+        cluster.parent.children.push(child);
+      }
+      cluster.parent.children = cluster.parent.children.filter(c => c !== cluster);
+      dirMap.delete(cluster.dir);
+    }
+  }
+  collapseSmall(root);
+  computeAllNodes(root);
+
+  // Tag each node with its deepest cluster
+  const nodeMap = new Map();
+  function tagNodes(cluster) {
+    for (const n of cluster.directNodes) {
+      n._clusterDir = cluster.dir;
+      n._clusterDepth = cluster.depth;
+      nodeMap.set(n.id, cluster);
+    }
+    for (const child of cluster.children) tagNodes(child);
+  }
+  tagNodes(root);
+
+  return { root, nodeMap, dirMap };
+}
+
+function computeRecursiveAnchors(cluster, cx, cy, budget) {
+  cluster.anchorX = cx;
+  cluster.anchorY = cy;
+  cluster.anchorRadius = budget;
+
+  const items = [];
+  if (cluster.directNodes.length > 0) {
+    items.push({ type: 'direct', weight: Math.sqrt(cluster.directNodes.length) });
+  }
+  for (const child of cluster.children) {
+    items.push({ type: 'cluster', cluster: child, weight: Math.sqrt(child.allNodes.length) });
+  }
+
+  if (items.length === 0) return;
+  if (items.length === 1 && items[0].type === 'cluster') {
+    computeRecursiveAnchors(items[0].cluster, cx, cy, budget * 0.85);
+    return;
+  }
+
+  const totalWeight = items.reduce((s, it) => s + it.weight, 0) || 1;
+  const orbitRadius = Math.max(20, budget * 0.45);
+
+  items.forEach((item, i) => {
+    const angle = (2 * Math.PI * i) / items.length - Math.PI / 2;
+    const itemCx = cx + Math.cos(angle) * orbitRadius;
+    const itemCy = cy + Math.sin(angle) * orbitRadius;
+    if (item.type === 'cluster') {
+      const share = item.weight / totalWeight;
+      const childBudget = Math.max(20, budget * 0.5 * share * items.length);
+      computeRecursiveAnchors(item.cluster, itemCx, itemCy, childBudget);
+    }
+  });
+}
+
+function computeClusterGeo(cluster) {
+  const nodes = cluster.allNodes;
+  if (!nodes || nodes.length === 0) return { cx: 0, cy: 0, radius: 10, count: 0 };
+  let sx = 0, sy = 0;
+  for (const n of nodes) { sx += (n.x || 0); sy += (n.y || 0); }
+  const cx = sx / nodes.length;
+  const cy = sy / nodes.length;
+  let maxDist = 0;
+  for (const n of nodes) {
+    const d = Math.sqrt(((n.x || 0) - cx) ** 2 + ((n.y || 0) - cy) ** 2);
+    if (d > maxDist) maxDist = d;
+  }
+  return { cx, cy, radius: maxDist + 20, count: nodes.length };
+}
+
 export default function NeuralMap() {
   const graphData = useGraph(s => s.graphData);
   const fileActivity = useGraph(s => s.fileActivity);
@@ -772,7 +898,7 @@ export default function NeuralMap() {
         // Continuous zoom based on deltaY magnitude
         const zoomIntensity = 0.002;
         const delta = -e.deltaY * zoomIntensity;
-        targetScale = Math.max(0.3, Math.min(8, targetScale * (1 + delta)));
+        targetScale = Math.max(0.05, Math.min(8, targetScale * (1 + delta)));
         // Store cursor position for zoom-toward-cursor
         const cRect = app.canvas.getBoundingClientRect();
         st._zoomCursorX = e.clientX - cRect.left;
@@ -1023,206 +1149,114 @@ export default function NeuralMap() {
 
     const graphRadius = Math.min(st.width, st.height) * 0.3;
 
-    // Tag each node with cluster directory (2-depth max)
-    // e.g. 'lib/adapters/claude.js' → clusterDir='lib/adapters', topDir='lib'
-    // e.g. 'lib/index.js' → clusterDir='lib', topDir='lib'
-    // e.g. 'package.json' → clusterDir='_root', topDir='_root'
-    const topDirSet = new Set();
-    const clusterDirSet = new Set();
-    const clusterDirCounts = {};
-    for (const n of st.nodes) {
-      const dir = n.dir || '_root';
-      const parts = dir === '_root' ? ['_root'] : dir.split('/');
-      n._topDir = parts[0];
-      // Use up to 2 levels for clustering (e.g. 'lib/adapters')
-      n._clusterDir = parts.length >= 2 ? parts.slice(0, 2).join('/') : parts[0];
-      topDirSet.add(n._topDir);
-      clusterDirSet.add(n._clusterDir);
-      clusterDirCounts[n._clusterDir] = (clusterDirCounts[n._clusterDir] || 0) + 1;
-    }
+    // ── Build recursive cluster tree ──
+    const clusterTree = buildClusterTree(st.nodes);
+    st.clusterTree = clusterTree;
+    computeRecursiveAnchors(clusterTree.root, 0, 0, graphRadius);
 
-    // Collapse small sub-clusters (< 2 files) back to parent
-    for (const n of st.nodes) {
-      if (n._clusterDir !== n._topDir && (clusterDirCounts[n._clusterDir] || 0) < 2) {
-        n._clusterDir = n._topDir;
+    // Populate dirGroups from cluster tree (for boundary drawing + labels)
+    const clusterGroups = {};
+    (function populateGroups(cluster) {
+      if (cluster.allNodes.length >= 2) {
+        clusterGroups[cluster.dir] = { nodes: cluster.allNodes, depth: cluster.depth };
       }
-    }
+      for (const child of cluster.children) populateGroups(child);
+    })(clusterTree.root);
+    dirGroups.current = clusterGroups;
 
-    // Build anchor system: top-level dirs on outer circle, sub-dirs orbit their parent
-    const topDirs = [...topDirSet];
-    const anchorRadius = graphRadius * 0.7;
-    const anchors = {};
-
-    // Top-level anchors — arranged on a circle
-    topDirs.forEach((td, i) => {
-      const angle = (2 * Math.PI * i) / topDirs.length - Math.PI / 2;
-      anchors[td] = {
-        x: Math.cos(angle) * anchorRadius,
-        y: Math.sin(angle) * anchorRadius,
-      };
-    });
-
-    // Sub-cluster anchors — orbit around parent anchor
-    const subsByParent = {};
-    for (const cd of clusterDirSet) {
-      if (cd.includes('/')) {
-        const parent = cd.split('/')[0];
-        if (!subsByParent[parent]) subsByParent[parent] = [];
-        subsByParent[parent].push(cd);
-      }
-    }
-    for (const [parent, subs] of Object.entries(subsByParent)) {
-      const parentAnchor = anchors[parent];
-      if (!parentAnchor) continue;
-      const subRadius = 35 + subs.length * 8; // orbit radius scales with sub-count
-      subs.forEach((sub, i) => {
-        // Only create if not collapsed
-        if (!clusterDirCounts[sub] || clusterDirCounts[sub] < 2) return;
-        const angle = (2 * Math.PI * i) / subs.length;
-        anchors[sub] = {
-          x: parentAnchor.x + Math.cos(angle) * subRadius,
-          y: parentAnchor.y + Math.sin(angle) * subRadius,
-        };
-      });
-    }
-
-    // Pre-position nodes near their cluster anchor (eliminates "swarm" startup)
+    // Pre-position nodes near their cluster anchor
     for (const n of st.nodes) {
       if (n.x != null && n.y != null) continue;
-      const anchor = anchors[n._clusterDir] || anchors[n._topDir];
-      if (anchor) {
-        n.x = anchor.x + (Math.random() - 0.5) * 40;
-        n.y = anchor.y + (Math.random() - 0.5) * 40;
+      const cluster = clusterTree.nodeMap.get(n.id);
+      if (cluster) {
+        n.x = cluster.anchorX + (Math.random() - 0.5) * 30;
+        n.y = cluster.anchorY + (Math.random() - 0.5) * 30;
       } else {
         n.x = (Math.random() - 0.5) * graphRadius;
         n.y = (Math.random() - 0.5) * graphRadius;
       }
     }
 
-    // Custom force: pull each node toward its cluster anchor (2-depth)
-    function forceGroupClustering(alpha) {
-      const k = alpha * 0.25;
+    // ── Unified hierarchy force: gravity + sibling repulsion + containment ──
+    function forceHierarchy(alpha) {
+      const geoCache = new Map();
+      function getGeo(cluster) {
+        if (geoCache.has(cluster.dir)) return geoCache.get(cluster.dir);
+        const geo = computeClusterGeo(cluster);
+        geoCache.set(cluster.dir, geo);
+        return geo;
+      }
+
+      // 1. Cluster gravity: pull nodes toward their deepest cluster anchor
+      const kGrav = alpha * 0.25;
       for (const n of st.nodes) {
         if (n.x == null) continue;
-        const anchor = anchors[n._clusterDir] || anchors[n._topDir];
-        if (!anchor) continue;
-        n.vx += (anchor.x - n.x) * k;
-        n.vy += (anchor.y - n.y) * k;
-      }
-    }
-
-    // ── Hierarchy-aware cluster physics ──
-    // Two forces: (1) sibling repulsion (same-level clusters don't overlap)
-    //             (2) containment (children can't escape parent boundary)
-    const CLUSTER_PADDING = 35;
-
-    // Build hierarchy: group clusterDirs by their parent topDir
-    const childrenByParent = {}; // topDir → [clusterDir, ...]
-    for (const cd of clusterDirSet) {
-      if (cd.includes('/')) {
-        const parent = cd.split('/')[0];
-        if (!childrenByParent[parent]) childrenByParent[parent] = [];
-        childrenByParent[parent].push(cd);
-      }
-    }
-
-    // Collect nodes per cluster (clusterDir) and per topDir
-    function computeClusterGeometry() {
-      const byCluster = {};
-      const byTop = {};
-      for (const n of st.nodes) {
-        const cd = n._clusterDir || n._topDir || '_root';
-        const td = n._topDir || '_root';
-        if (!byCluster[cd]) byCluster[cd] = [];
-        if (!byTop[td]) byTop[td] = [];
-        byCluster[cd].push(n);
-        byTop[td].push(n);
+        const cluster = clusterTree.nodeMap.get(n.id);
+        if (!cluster) continue;
+        n.vx += (cluster.anchorX - n.x) * kGrav;
+        n.vy += (cluster.anchorY - n.y) * kGrav;
       }
 
-      const geo = {};
-      for (const [dir, nodes] of Object.entries(byCluster)) {
-        let sx = 0, sy = 0;
-        for (const n of nodes) { sx += n.x || 0; sy += n.y || 0; }
-        const cx = sx / nodes.length, cy = sy / nodes.length;
-        let maxDist = 0;
-        for (const n of nodes) {
-          const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
-          if (d > maxDist) maxDist = d;
-        }
-        geo[dir] = { cx, cy, radius: maxDist + 25, nodes, count: nodes.length };
-      }
-      // Also compute topDir geometry (parent circles)
-      for (const [dir, nodes] of Object.entries(byTop)) {
-        if (geo[dir]) continue; // already computed as clusterDir
-        let sx = 0, sy = 0;
-        for (const n of nodes) { sx += n.x || 0; sy += n.y || 0; }
-        const cx = sx / nodes.length, cy = sy / nodes.length;
-        let maxDist = 0;
-        for (const n of nodes) {
-          const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
-          if (d > maxDist) maxDist = d;
-        }
-        geo[dir] = { cx, cy, radius: maxDist + 40, nodes, count: nodes.length };
-      }
-      return geo;
-    }
+      // 2. Tree walk: sibling repulsion + containment + parent expansion
+      function processCluster(cluster) {
+        const siblings = cluster.children;
 
-    function repelClusters(geo, dirA, dirB, padding, strength) {
-      const a = geo[dirA], b = geo[dirB];
-      if (!a || !b || a.count < 2 || b.count < 2) return;
-      const dx = b.cx - a.cx, dy = b.cy - a.cy;
-      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const minDist = a.radius + b.radius + padding;
-      if (dist >= minDist) return;
-      const force = (minDist - dist) * strength / dist;
-      const fx = dx * force, fy = dy * force;
-      for (const n of a.nodes) { n.vx -= fx; n.vy -= fy; }
-      for (const n of b.nodes) { n.vx += fx; n.vy += fy; }
-    }
-
-    function forceClusterRepulsion(alpha) {
-      const geo = computeClusterGeometry();
-      const k = alpha * 0.4;
-
-      // 1) Top-level clusters repel each other (strongest)
-      const tops = [...topDirSet].filter(d => geo[d] && geo[d].count >= 2);
-      for (let i = 0; i < tops.length; i++) {
-        for (let j = i + 1; j < tops.length; j++) {
-          repelClusters(geo, tops[i], tops[j], CLUSTER_PADDING * 1.5, k * 1.2);
-        }
-      }
-
-      // 2) Sibling sub-clusters repel each other (same parent)
-      for (const [, children] of Object.entries(childrenByParent)) {
-        for (let i = 0; i < children.length; i++) {
-          for (let j = i + 1; j < children.length; j++) {
-            repelClusters(geo, children[i], children[j], CLUSTER_PADDING, k);
-          }
-        }
-      }
-
-      // 3) Containment: child cluster nodes must stay inside parent boundary
-      for (const [parent, children] of Object.entries(childrenByParent)) {
-        const pg = geo[parent];
-        if (!pg || pg.count < 2) continue;
-        const containR = pg.radius - 10; // slightly inside parent edge
-        const kContain = alpha * 0.5;
-        for (const cd of children) {
-          const cg = geo[cd];
-          if (!cg) continue;
-          for (const n of cg.nodes) {
-            const dx = n.x - pg.cx, dy = n.y - pg.cy;
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            if (dist > containR) {
-              // Pull back toward parent center
-              const overshoot = dist - containR;
-              const pull = overshoot * kContain / dist;
-              n.vx -= dx * pull;
-              n.vy -= dy * pull;
+        // Sibling repulsion: same-parent clusters push apart (no overlap)
+        if (siblings.length >= 2) {
+          const kRepel = alpha * 0.4;
+          for (let i = 0; i < siblings.length; i++) {
+            for (let j = i + 1; j < siblings.length; j++) {
+              const ga = getGeo(siblings[i]);
+              const gb = getGeo(siblings[j]);
+              if (ga.count < 2 || gb.count < 2) continue;
+              const dx = gb.cx - ga.cx;
+              const dy = gb.cy - ga.cy;
+              const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+              const minDist = ga.radius + gb.radius + 25;
+              if (dist >= minDist) continue;
+              const force = (minDist - dist) * kRepel / dist;
+              const fx = dx * force;
+              const fy = dy * force;
+              for (const n of siblings[i].allNodes) { n.vx -= fx; n.vy -= fy; }
+              for (const n of siblings[j].allNodes) { n.vx += fx; n.vy += fy; }
             }
           }
         }
+
+        // Containment: children must stay inside parent boundary
+        // If exceeded: 70% pull child inward + 30% push parent outward (expansion)
+        if (cluster.parent && cluster.allNodes.length >= 2) {
+          const parentGeo = getGeo(cluster.parent);
+          const childGeo = getGeo(cluster);
+          const dx = childGeo.cx - parentGeo.cx;
+          const dy = childGeo.cy - parentGeo.cy;
+          const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
+          const maxDist = Math.max(0, parentGeo.radius - childGeo.radius - 10);
+
+          if (dist > maxDist) {
+            const overshoot = dist - maxDist;
+            const kContain = alpha * 0.6;
+            const pull = overshoot * kContain / dist;
+            const prefix = cluster.dir + '/';
+
+            for (const n of cluster.allNodes) {
+              n.vx -= dx * pull * 0.7;
+              n.vy -= dy * pull * 0.7;
+            }
+
+            for (const n of cluster.parent.allNodes) {
+              if (n._clusterDir !== cluster.dir && !(n._clusterDir || '').startsWith(prefix)) {
+                n.vx += dx * pull * 0.3;
+                n.vy += dy * pull * 0.3;
+              }
+            }
+          }
+        }
+
+        for (const child of cluster.children) processCluster(child);
       }
+
+      processCluster(clusterTree.root);
     }
 
     // Cache import edge count
@@ -1279,8 +1313,7 @@ export default function NeuralMap() {
           return Math.max(nodeR + 12, textW / 2 + 8);
         })
         .strength(1.0).iterations(3))
-      .force('groupClustering', forceGroupClustering)
-      .force('clusterRepulsion', forceClusterRepulsion)
+      .force('hierarchy', forceHierarchy)
       .force('radial', d3Force.forceRadial(graphRadius, 0, 0).strength(0.05))
       .force('center', d3Force.forceCenter(0, 0).strength(0.02))
       .alphaDecay(0.03)
@@ -1589,18 +1622,18 @@ function findNodeAt(st, wx, wy, radius) {
 }
 
 // ── Update LOD visibility based on zoom scale ──
-let lastLodBucket = -1;
+let lastLodBucket = -2;
 function updateLOD(st) {
   const scale = st.world ? st.world.scale.x : 1;
 
-  const bucket = scale < 0.4 ? 0 : scale < 0.7 ? 1 : scale < 1.5 ? 2 : scale < 2.5 ? 3 : 4;
+  const bucket = scale < 0.12 ? -1 : scale < 0.4 ? 0 : scale < 0.7 ? 1 : scale < 1.5 ? 2 : scale < 2.5 ? 3 : 4;
   if (bucket === lastLodBucket) return;
   lastLodBucket = bucket;
 
-  const labelAlpha = Math.max(0, Math.min(1, (scale - 0.4) / 0.3));
+  // Ultra-wide view: dots only, minimal labels
+  const labelAlpha = scale < 0.12 ? 0 : Math.max(0, Math.min(1, (scale - 0.4) / 0.3));
   const showDetail = scale > 1.5;
-  // Smooth scale: lerp between 0.5 and 1.0 over zoom range 0.3-0.7
-  const dotScale = Math.max(0.5, Math.min(1.0, (scale - 0.3) / 0.4));
+  const dotScale = scale < 0.12 ? 0.25 : Math.max(0.5, Math.min(1.0, (scale - 0.3) / 0.4));
 
   for (const [, sprite] of st.nodeSprites) {
     sprite.circle.scale.set(dotScale * sprite._baseScale);
@@ -2100,7 +2133,7 @@ function updateFrame(st) {
 
   // ── Links are Sprite-based — positions updated via updateLinkPositions() in ticker ──
 
-  // ── Draw cluster boundaries — only when dirty (simulation settled or data changed) ──
+  // ── Draw cluster boundaries — recursive depth-aware (single pass) ──
   const clusterGfx = st.clusterGfx;
   if (clusterGfx && st._clustersDirty) {
     st._clustersDirty = false;
@@ -2120,87 +2153,29 @@ function updateFrame(st) {
           if (d > maxDist) maxDist = d;
         }
       }
-      const r = maxDist + 25;
+      const depth = group.depth || 0;
+      const padding = Math.max(15, 30 - depth * 3);
+      const r = maxDist + padding;
 
-      // Dashed cluster boundary circle — colored by dominant file type
       const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
-      const clusterAlpha = isDarkTheme() ? 0.35 : 0.30;
-      drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, 1.5 / scale, 4 / scale);
-    }
-
-    // Parent directory boundaries (nested structures)
-    const drawnDirs = new Set(Object.keys(dirGroupMap));
-    const parentSeen = new Set();
-    for (const dir of drawnDirs) {
-      if (dir === '_root' || !dir.includes('/')) continue;
-      const parent = dir.split('/').slice(0, -1).join('/');
-      if (parentSeen.has(parent) || drawnDirs.has(parent)) continue;
-      parentSeen.add(parent);
-
-      const parentNodes = [];
-      for (const [d, g] of Object.entries(dirGroupMap)) {
-        if (d === parent || d.startsWith(parent + '/')) {
-          parentNodes.push(...g.nodes);
-        }
-      }
-      if (parentNodes.length < 3) continue;
-
-      let pcx = 0, pcy = 0, pcount = 0;
-      for (const n of parentNodes) {
-        if (n.x != null && n.y != null) { pcx += n.x; pcy += n.y; pcount++; }
-      }
-      if (pcount === 0) continue;
-      pcx /= pcount; pcy /= pcount;
-      let pmaxDist = 0;
-      for (const n of parentNodes) {
-        if (n.x != null && n.y != null) {
-          const d = Math.sqrt((n.x - pcx) ** 2 + (n.y - pcy) ** 2);
-          if (d > pmaxDist) pmaxDist = d;
-        }
-      }
-      const pr = pmaxDist + 40;
-      const parentClusterColor = cssColorToHex(getCssVar('--graph-cluster-label') || '#8b949e');
-      const parentAlpha = isDarkTheme() ? 0.20 : 0.18;
-      drawDashedCircle(clusterGfx, pcx, pcy, pr, parentClusterColor, parentAlpha, 1.5 / scale, 6 / scale);
+      const baseAlpha = isDarkTheme() ? 0.35 : 0.30;
+      const clusterAlpha = Math.max(0.08, baseAlpha - depth * 0.05);
+      const lineWidth = Math.max(0.5, 1.5 - depth * 0.2) / scale;
+      const dashLen = (4 + depth) / scale;
+      drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
     }
   }
 
-  // ── Update cluster labels (WoW map-style: size by hierarchy depth) ──
-  // Depth 0 = top-level (extension, webview) → largest
-  // Depth 1 = sub-cluster (extension/src) → medium
-  // Depth 2+ = deep (extension/src/components) → small
+  // ── Update cluster labels (recursive depth — WoW map-style size hierarchy) ──
   if (st.clusterLabelContainer) {
     const usedLabels = new Set();
     const baseLblAlpha = isDarkTheme() ? 0.50 : 0.40;
 
-    // Also render parent directory labels (top-level dirs that contain sub-clusters)
-    // Collect all dirs to render: dirGroupMap dirs + parent aggregate dirs
-    const allDirs = new Map(); // dir → { nodes, isAggregate }
+    // dirGroupMap already contains all hierarchy levels (populated from cluster tree)
     for (const [dir, group] of Object.entries(dirGroupMap)) {
       if (group.nodes.length < 2) continue;
-      allDirs.set(dir, { nodes: group.nodes, isAggregate: false });
-    }
-
-    // Add top-level parent aggregates (e.g. "extension" containing extension/src, extension/dist)
-    const drawnDirs = new Set(allDirs.keys());
-    const parentSeen = new Set();
-    for (const dir of drawnDirs) {
-      if (dir === '_root' || !dir.includes('/')) continue;
-      const parent = dir.split('/')[0];
-      if (parentSeen.has(parent) || drawnDirs.has(parent)) continue;
-      parentSeen.add(parent);
-      const parentNodes = [];
-      for (const [d, g] of Object.entries(dirGroupMap)) {
-        if (d === parent || d.startsWith(parent + '/')) parentNodes.push(...g.nodes);
-      }
-      if (parentNodes.length >= 2) {
-        allDirs.set(parent, { nodes: parentNodes, isAggregate: true });
-      }
-    }
-
-    for (const [dir, info] of allDirs) {
       let cx = 0, cy = 0, count = 0;
-      for (const n of info.nodes) {
+      for (const n of group.nodes) {
         if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
       }
       if (count === 0) continue;
@@ -2209,21 +2184,20 @@ function updateFrame(st) {
       const labelText = dir === '_root' ? '(root)' : dir.split('/').pop();
       usedLabels.add(dir);
 
-      // Hierarchy depth determines label scale (WoW continent → region → town)
-      const depth = dir === '_root' ? 0 : dir.split('/').length - 1;
-      // depth 0 (top-level): 2.5x, depth 1: 1.0x, depth 2+: 0.6x
-      const depthScale = depth === 0 ? 2.5 : depth === 1 ? 1.0 : 0.6;
+      // Recursive depth: exponential scale decay (continent → region → town → street)
+      const depth = group.depth != null ? group.depth : (dir === '_root' ? 0 : dir.split('/').length - 1);
+      const depthScale = Math.max(0.35, 2.5 * Math.pow(0.55, depth));
       const lblScale = (42 / 48) * depthScale;
 
-      // Alpha also varies: top-level more prominent
-      const depthAlpha = depth === 0 ? baseLblAlpha * 1.4 : depth === 1 ? baseLblAlpha : baseLblAlpha * 0.7;
+      // Alpha: exponential decay with depth
+      const depthAlpha = baseLblAlpha * Math.max(0.25, 1.4 * Math.pow(0.7, depth));
       const labelAlpha = Math.max(0, Math.min(depthAlpha, depthAlpha * (1 - (scale - 0.5) / 1.5)));
 
-      // Color: top-level = theme color (prominent), sub = dominant file color
+      // Color: top-level = theme color, deeper = dominant file color
       const isTopLevel = depth === 0 || dir === '_root';
       const clusterFill = isTopLevel
         ? (getCssVar('--graph-cluster-label') || '#a1a1aa')
-        : ensureContrast(getDominantColor(info.nodes));
+        : ensureContrast(getDominantColor(group.nodes));
 
       let lbl = st.clusterLabels.get(dir);
       if (!lbl) {
@@ -2243,8 +2217,9 @@ function updateFrame(st) {
         lbl.scale.set(lblScale);
       }
 
-      // Position: top-level labels offset above cluster center to avoid overlap with children
-      const yOffset = (depth === 0 && !info.isAggregate) ? 0 : (depth === 0 ? -((info.nodes.length > 5 ? 30 : 15)) : 0);
+      // Top-level labels offset above to avoid overlap with children
+      const hasChildren = Object.keys(dirGroupMap).some(d => d !== dir && d.startsWith(dir + '/'));
+      const yOffset = (depth === 0 && hasChildren) ? -(group.nodes.length > 5 ? 30 : 15) : 0;
       lbl.position.set(cx, cy + yOffset);
       lbl._baseAlpha = labelAlpha;
       if (!st._hoveredRef?.current) {
@@ -2492,7 +2467,7 @@ function zoomToFit(st) {
     (st.height - padding * 2) / graphH,
     4,
   );
-  const k = Math.max(0.3, Math.min(fitScale, 2));
+  const k = Math.max(0.05, Math.min(fitScale, 2));
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
   st.world.scale.set(k);
