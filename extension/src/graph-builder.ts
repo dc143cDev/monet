@@ -54,11 +54,21 @@ const FILE_TYPES: Record<string, string> = {
   '.css': 'style', '.scss': 'style', '.less': 'style',
   '.html': 'markup', '.htm': 'markup', '.vue': 'markup', '.svelte': 'markup',
   '.json': 'config', '.yaml': 'config', '.yml': 'config', '.toml': 'config',
+  '.ini': 'config', '.cfg': 'config', '.env': 'config',
+  '.tf': 'config', '.hcl': 'config', '.proto': 'config',
   '.md': 'doc', '.txt': 'doc', '.rst': 'doc',
   '.sh': 'script', '.bash': 'script', '.zsh': 'script',
   '.go': 'go', '.rs': 'rust', '.rb': 'ruby', '.java': 'java',
   '.swift': 'swift', '.kt': 'kotlin', '.dart': 'dart',
   '.c': 'c', '.cpp': 'c', '.h': 'c', '.hpp': 'c',
+  '.php': 'php', '.lua': 'lua', '.r': 'r', '.R': 'r',
+  '.scala': 'scala', '.zig': 'zig', '.nim': 'nim',
+  '.ex': 'elixir', '.exs': 'elixir', '.erl': 'erlang',
+  '.cs': 'csharp', '.fs': 'fsharp', '.fsx': 'fsharp',
+  '.sql': 'sql', '.graphql': 'graphql', '.gql': 'graphql',
+  '.xml': 'markup', '.svg': 'markup',
+  '.dockerfile': 'config', '.Dockerfile': 'config',
+  '.lock': 'config', '.wasm': 'wasm',
 };
 
 // ── .gitignore parser ──

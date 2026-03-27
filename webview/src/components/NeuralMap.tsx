@@ -24,6 +24,19 @@ const EXT_COLORS = {
   '.kt': '#A97BFF',
   '.dart': '#00B4AB',
   '.c': '#555555', '.cpp': '#f34b7d', '.h': '#555555', '.hpp': '#f34b7d',
+  // Extended coverage
+  '.php': '#4F5D95', '.lua': '#000080', '.r': '#198CE7', '.R': '#198CE7',
+  '.scala': '#c22d40', '.zig': '#ec915c', '.nim': '#ffc200',
+  '.ex': '#6e4a7e', '.exs': '#6e4a7e', '.erl': '#B83998',
+  '.cs': '#178600', '.fs': '#b845fc', '.fsx': '#b845fc',
+  '.sql': '#e38c00', '.graphql': '#e10098', '.gql': '#e10098',
+  '.proto': '#5a6f8a',
+  '.tf': '#5C4EE5', '.hcl': '#5C4EE5',
+  '.dockerfile': '#384d54', '.Dockerfile': '#384d54',
+  '.xml': '#0060ac', '.svg': '#ff9900',
+  '.wasm': '#654ff0',
+  '.env': '#ecd53f', '.ini': '#d1dbe0', '.cfg': '#d1dbe0',
+  '.lock': '#6e7681',
 };
 
 const TYPE_COLORS = {
@@ -34,17 +47,125 @@ const TYPE_COLORS = {
   dart: '#00B4AB', c: '#555555', other: null,
 };
 
+// ── Theme-adaptive color utilities ──
+
 // Read CSS custom property value (reactive to theme changes)
 function getCssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+// Parse hex color to RGB
+function hexToRgb(hex) {
+  const c = hex.startsWith('#') ? hex.slice(1) : hex;
+  const full = c.length === 3 ? c[0]+c[0]+c[1]+c[1]+c[2]+c[2] : c;
+  const v = parseInt(full, 16);
+  return { r: (v >> 16) & 255, g: (v >> 8) & 255, b: v & 255 };
+}
+
+// RGB to HSL
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return { h: 0, s: 0, l };
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+  else if (max === g) h = ((b - r) / d + 2) / 6;
+  else h = ((r - g) / d + 4) / 6;
+  return { h, s, l };
+}
+
+// HSL to hex
+function hslToHex(h, s, l) {
+  const hue2rgb = (p, q, t) => {
+    if (t < 0) t += 1; if (t > 1) t -= 1;
+    if (t < 1/6) return p + (q - p) * 6 * t;
+    if (t < 1/2) return q;
+    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+    return p;
+  };
+  let r, g, b;
+  if (s === 0) { r = g = b = l; }
+  else {
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    r = hue2rgb(p, q, h + 1/3);
+    g = hue2rgb(p, q, h);
+    b = hue2rgb(p, q, h - 1/3);
+  }
+  const toHex = v => Math.round(v * 255).toString(16).padStart(2, '0');
+  return '#' + toHex(r) + toHex(g) + toHex(b);
+}
+
+// Detect if current theme is dark (cached, refreshed on theme change)
+let _isDarkTheme = null;
+let _bgLuminance = 0;
+function isDarkTheme() {
+  if (_isDarkTheme != null) return _isDarkTheme;
+  refreshThemeState();
+  return _isDarkTheme;
+}
+
+function refreshThemeState() {
+  // Check VSCode body class first (most reliable)
+  const bodyClass = document.body.className || '';
+  if (bodyClass.includes('vscode-dark') || bodyClass.includes('vscode-high-contrast')) {
+    _isDarkTheme = true;
+  } else if (bodyClass.includes('vscode-light')) {
+    _isDarkTheme = false;
+  } else {
+    // Fallback: compute from editor background
+    const bg = getCssVar('--vscode-editor-background') || '#1e1e1e';
+    const rgb = hexToRgb(bg);
+    _bgLuminance = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+    _isDarkTheme = _bgLuminance < 0.5;
+  }
+  const bg = getCssVar('--vscode-editor-background') || (_isDarkTheme ? '#1e1e1e' : '#ffffff');
+  const rgb = hexToRgb(bg);
+  _bgLuminance = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+}
+
+// Watch for theme changes
+if (typeof MutationObserver !== 'undefined') {
+  const _themeObserver = new MutationObserver(() => {
+    _isDarkTheme = null; // invalidate cache
+  });
+  if (document.body) {
+    _themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+}
+
+// Ensure node color has enough contrast against the background
+function ensureContrast(hexColor) {
+  const rgb = hexToRgb(hexColor);
+  const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
+  const dark = isDarkTheme();
+
+  if (dark) {
+    // Dark theme: clamp minimum lightness to 45%, boost saturation slightly
+    if (hsl.l < 0.45) {
+      hsl.l = 0.45 + (hsl.l * 0.2); // preserve relative ordering
+      hsl.s = Math.min(1, hsl.s * 1.15);
+    }
+  } else {
+    // Light theme: clamp maximum lightness to 60%
+    if (hsl.l > 0.60) {
+      hsl.l = 0.60 - ((1 - hsl.l) * 0.1);
+      hsl.s = Math.min(1, hsl.s * 1.1);
+    }
+  }
+  return hslToHex(hsl.h, hsl.s, hsl.l);
+}
+
 function getNodeFallbackColor() {
-  return getCssVar('--graph-node-fallback') || '#8b949e';
+  return getCssVar('--graph-node-fallback') || (isDarkTheme() ? '#a1a1aa' : '#71717a');
 }
 
 function getNodeColor(node) {
-  return EXT_COLORS[node.ext] || TYPE_COLORS[node.type] || getNodeFallbackColor();
+  const raw = EXT_COLORS[node.ext] || TYPE_COLORS[node.type] || getNodeFallbackColor();
+  return ensureContrast(raw);
 }
 
 const WORKER_COLORS = [
@@ -1486,7 +1607,7 @@ function updateHoverState(st) {
     for (const [dir, lbl] of st.clusterLabels) {
       let targetLblAlpha;
       if (!hId && !currentFocused) {
-        targetLblAlpha = lbl._baseAlpha || 0.35; // restore natural
+        targetLblAlpha = lbl._baseAlpha || (isDarkTheme() ? 0.50 : 0.40); // restore natural
       } else if (currentFocused && !hId) {
         targetLblAlpha = 0.05; // dim during session focus
       } else if (hoveredDir && (dir === hoveredDir || hoveredDir.startsWith(dir + '/'))) {
@@ -1521,7 +1642,8 @@ function drawLinks(st) {
   st.linkGfx.clear();
 
   const showDirEdges = st.importEdgeCount === 0;
-  const alpha = showDirEdges ? 0.35 : 0.45;
+  const dark = isDarkTheme();
+  const alpha = showDirEdges ? (dark ? 0.40 : 0.30) : (dark ? 0.50 : 0.40);
 
   for (const link of st.links) {
     if (link._type === 'directory' && !showDirEdges) continue;
@@ -1531,8 +1653,8 @@ function drawLinks(st) {
     st.linkGfx.moveTo(s.x, s.y);
     st.linkGfx.lineTo(t.x, t.y);
   }
-  const edgeColor = cssColorToHex(getCssVar('--graph-edge-hex') || '#a1a1aa');
-  st.linkGfx.stroke({ width: 1.0, color: edgeColor, alpha: Math.max(alpha, 0.3) });
+  const edgeColor = cssColorToHex(getCssVar('--graph-edge-hex') || (dark ? '#a1a1aa' : '#71717a'));
+  st.linkGfx.stroke({ width: 1.0, color: edgeColor, alpha });
 }
 
 function updateLinkPositions(st) {
@@ -1867,8 +1989,9 @@ function updateFrame(st) {
       const r = maxDist + 25;
 
       // Dashed cluster boundary circle — colored by dominant file type
-      const clusterColor = cssColorToHex(getDominantColor(group.nodes));
-      drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, 0.12, 1 / scale, 4 / scale);
+      const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
+      const clusterAlpha = isDarkTheme() ? 0.35 : 0.30;
+      drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, 1.5 / scale, 4 / scale);
     }
 
     // Parent directory boundaries (nested structures)
@@ -1903,14 +2026,16 @@ function updateFrame(st) {
       }
       const pr = pmaxDist + 40;
       const parentClusterColor = cssColorToHex(getCssVar('--graph-cluster-label') || '#8b949e');
-      drawDashedCircle(clusterGfx, pcx, pcy, pr, parentClusterColor, 0.06, 1.5 / scale, 6 / scale);
+      const parentAlpha = isDarkTheme() ? 0.20 : 0.18;
+      drawDashedCircle(clusterGfx, pcx, pcy, pr, parentClusterColor, parentAlpha, 1.5 / scale, 6 / scale);
     }
   }
 
   // ── Update cluster labels (WoW-style centered text) ──
   if (st.clusterLabelContainer) {
     const usedLabels = new Set();
-    const labelAlpha = Math.max(0, Math.min(0.35, 0.35 * (1 - (scale - 0.5) / 1.5)));
+    const baseLblAlpha = isDarkTheme() ? 0.50 : 0.40;
+    const labelAlpha = Math.max(0, Math.min(baseLblAlpha, baseLblAlpha * (1 - (scale - 0.5) / 1.5)));
 
     for (const [dir, group] of Object.entries(dirGroupMap)) {
       if (group.nodes.length < 2) continue;
