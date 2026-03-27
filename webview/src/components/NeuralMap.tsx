@@ -1458,50 +1458,85 @@ export default function NeuralMap() {
   return (
     <div ref={containerRef} className="graph-view" style={{ position: 'relative' }}>
       {tooltip && (
-        <div className="graph-tooltip" style={{
+        <div className="node-tooltip-card" style={{
           position: 'absolute',
           left: tooltip.x,
           top: tooltip.y,
           pointerEvents: 'none',
-          background: 'var(--tooltip-bg)',
-          color: 'var(--tooltip-text)',
-          padding: '6px 10px',
-          borderRadius: '6px',
-          fontSize: '12px',
-          lineHeight: '1.5',
-          maxWidth: '250px',
           zIndex: 100,
-          boxShadow: 'var(--shadow-md)',
-          border: '1px solid var(--tooltip-border)',
         }}>
-          <div style={{ fontWeight: 600, color: getNodeColor(tooltip.node) }}>
-            {tooltip.node.name}
+          {/* Header: colored accent + filename */}
+          <div className="node-tooltip-accent" style={{ background: getNodeColor(tooltip.node) }} />
+          <div className="node-tooltip-header">
+            <span className="node-tooltip-dot" style={{ color: getNodeColor(tooltip.node) }}>{'\u25cf'}</span>
+            <span className="node-tooltip-name">{tooltip.node.name}</span>
+            <span className="node-tooltip-ext">{tooltip.node.ext}</span>
           </div>
-          <div style={{ color: 'var(--tooltip-secondary)', fontSize: '11px' }}>
-            {tooltip.node.dir || '(root)'}
-          </div>
-          <div style={{ fontSize: '11px', marginTop: '2px', color: 'var(--tooltip-secondary)' }}>
-            {tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}
+
+          {/* Path */}
+          <div className="node-tooltip-path">{tooltip.node.dir || '(root)'}</div>
+
+          {/* Meta row: size + lines + git status */}
+          <div className="node-tooltip-meta">
+            <span>{tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}</span>
+            {tooltip.node.lineCount > 0 && (
+              <span>{'\u00b7'} {tooltip.node.lineCount.toLocaleString()} lines</span>
+            )}
             {tooltip.node.gitStatus && tooltip.node.gitStatus !== 'clean' && (
               <span style={{
-                marginLeft: '8px',
-                color: tooltip.node.gitStatus === 'modified' ? 'var(--accent-orange)'
-                     : tooltip.node.gitStatus === 'staged' ? 'var(--accent-green)' : 'var(--tooltip-secondary)'
+                color: tooltip.node.gitStatus === 'modified' ? '#f59e0b'
+                     : tooltip.node.gitStatus === 'staged' ? '#4ade80' : '#71717a'
               }}>
-                {'\u25cf'} {tooltip.node.gitStatus}
+                {'\u00b7'} {tooltip.node.gitStatus}
               </span>
             )}
           </div>
+
+          {/* Image/SVG type indicator */}
+          {['.png','.jpg','.jpeg','.gif','.webp','.bmp','.ico'].includes(tooltip.node.ext) && (
+            <div className="node-tooltip-preview-badge">Image</div>
+          )}
+          {tooltip.node.ext === '.svg' && (
+            <div className="node-tooltip-preview-badge">SVG</div>
+          )}
+
+          {/* Session activity on this node */}
           {(() => {
-            const activity = activeNodes.current?.get(tooltip.node.id);
-            if (!activity) return null;
+            // Collect all sessions that touched this file
+            const activities = [];
+            if (activeNodes.current) {
+              const act = activeNodes.current.get(tooltip.node.id);
+              if (act) activities.push(act);
+            }
+            // Also check recent fileActivity for historical touches
+            const recentActs = [];
+            const seen = new Set();
+            for (let i = fileActivity.length - 1; i >= 0 && recentActs.length < 5; i--) {
+              const a = fileActivity[i];
+              if (a.files?.includes(tooltip.node.id) && !seen.has(a.sessionId)) {
+                seen.add(a.sessionId);
+                recentActs.push(a);
+              }
+            }
+            if (recentActs.length === 0 && activities.length === 0) return null;
             const actionLabels = {
-              read: 'reading', edit: 'editing', write: 'writing',
-              glob: 'scanning', grep: 'searching', persisted: 'saved', commit: 'committed',
+              read: 'read', edit: 'edited', write: 'wrote',
+              glob: 'scanned', grep: 'searched', persisted: 'saved', commit: 'committed',
             };
+            const allActs = recentActs.length > 0 ? recentActs : activities;
             return (
-              <div style={{ marginTop: '3px', fontSize: '11px', color: activity.color }}>
-                {'\u25cf'} {activity.taskName || 'Worker'} — {actionLabels[activity.action] || activity.action}
+              <div className="node-tooltip-sessions">
+                {allActs.map((act, i) => {
+                  const wcm = workerColorMap.current;
+                  const c = wcm?.get(act.taskId || act.sessionId) || wcm?.get(act.sessionId) || act.color || '#60a5fa';
+                  return (
+                    <div key={i} className="node-tooltip-session-row">
+                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
+                      <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
+                      <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
+                    </div>
+                  );
+                })}
               </div>
             );
           })()}
@@ -1820,7 +1855,7 @@ function updateHoverState(st) {
 
     for (const [id, sprite] of st.nodeSprites) {
       const isSessionNode = sessionNodeIds.has(id);
-      const targetAlpha = isSessionNode ? 1.0 : 0.015;
+      const targetAlpha = isSessionNode ? 1.0 : 0.008;
       const diff = targetAlpha - sprite.container.alpha;
       if (Math.abs(diff) > 0.005) {
         const speed = diff > 0 ? 0.15 : 0.05;
@@ -1857,9 +1892,9 @@ function updateHoverState(st) {
       } else if (id === hId) {
         targetAlpha = 1.0;
       } else if (neighbors && neighbors.has(id)) {
-        targetAlpha = 0.85;
+        targetAlpha = 0.7;
       } else {
-        targetAlpha = 0.03;
+        targetAlpha = 0.008;
       }
       const diff = targetAlpha - sprite.container.alpha;
       if (Math.abs(diff) > 0.005) {
