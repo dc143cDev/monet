@@ -786,11 +786,36 @@ export default function NeuralMap() {
       app.ticker.add(() => {
         if (st.destroyed || !st.app || !st.world) return;
         tickCount++;
+
+        // ── Entrance animation — Obsidian-style smooth expansion from center ──
+        if (st._entranceActive) {
+          st._entranceProgress = Math.min(1, st._entranceProgress + 0.016); // ~60 frames ≈ 1s
+          const t = 1 - Math.pow(1 - st._entranceProgress, 3); // ease-out cubic
+          const posT = 0.05 + 0.95 * t; // 5% → 100% of final position
+          for (const n of st.nodes) {
+            if (n._targetX != null) {
+              n.x = n._targetX * posT;
+              n.y = n._targetY * posT;
+            }
+          }
+          const alphaT = Math.min(1, t * 2.5); // fade in during first 40%
+          for (const [, sprite] of st.nodeSprites) {
+            sprite.container.position.set(sprite.node.x, sprite.node.y);
+            sprite.container.alpha = alphaT;
+          }
+          st._linksDirty = true;
+          st._clustersDirty = true;
+          if (st._entranceProgress >= 1) {
+            st._entranceActive = false;
+            for (const n of st.nodes) { delete n._targetX; delete n._targetY; }
+          }
+        }
+
         const simActive = st.simulation && st.simulation.alpha() > 0.001;
         const hasTrails = workerTrails.current.size > 0;
         const hasEffects = activeNodes.current.size > 0 || ripples.current.length > 0 || travelingParticles.current.length > 0 || hasTrails;
 
-        if (simActive) {
+        if (simActive && !st._entranceActive) {
           // Node positions: every frame (Sprite property, cheap)
           for (const [, sprite] of st.nodeSprites) {
             sprite.container.position.set(sprite.node.x, sprite.node.y);
@@ -800,8 +825,12 @@ export default function NeuralMap() {
           if (isDragging || tickCount % 5 === 0) {
             st._linksDirty = true;
             st._clustersDirty = true;
-            updateLinkPositions(st);
           }
+        }
+
+        // Flush dirty links (entrance, sim, or any other source)
+        if (st._linksDirty) {
+          updateLinkPositions(st);
         }
 
         // Activate hover animation when session is focused (from SessionCards hover)
@@ -813,7 +842,7 @@ export default function NeuralMap() {
         if (hoverAnimating) {
           updateHoverState(st);
         }
-        if (simActive || hasEffects || hoverAnimating) {
+        if (simActive || hasEffects || hoverAnimating || st._entranceActive || st._clustersDirty || st._linksDirty) {
           updateFrame(st);
         }
       });
@@ -1003,23 +1032,42 @@ export default function NeuralMap() {
       .velocityDecay(0.4)
       .stop(); // Don't auto-run — we'll tick manually below
 
-    // Run simulation to completion SYNCHRONOUSLY (invisible to user)
-    // ~300 ticks is enough for full convergence
+    // Run simulation to completion SYNCHRONOUSLY (compute final layout, invisible)
     for (let i = 0; i < 300; i++) {
       st.simulation.tick();
     }
 
-    // Now render the final positions in one shot
+    // Store final positions for entrance animation
+    for (const n of st.nodes) {
+      n._targetX = n.x;
+      n._targetY = n.y;
+      // Start near center (tiny cluster — 5% of final spread)
+      n.x = n._targetX * 0.05;
+      n.y = n._targetY * 0.05;
+    }
+
+    // Position sprites at starting positions, invisible
     for (const [, sprite] of st.nodeSprites) {
       sprite.container.position.set(sprite.node.x, sprite.node.y);
+      sprite.container.alpha = 0;
     }
+
+    // Compute zoom-to-fit from FINAL positions (camera ready before animation starts)
+    const savedPos = st.nodes.map(n => ({ x: n.x, y: n.y }));
+    for (const n of st.nodes) { n.x = n._targetX; n.y = n._targetY; }
+    zoomToFit(st);
+    for (let i = 0; i < st.nodes.length; i++) {
+      st.nodes[i].x = savedPos[i].x;
+      st.nodes[i].y = savedPos[i].y;
+    }
+
+    // Start entrance animation (ticker will drive it)
+    st._entranceProgress = 0;
+    st._entranceActive = true;
     st._clustersDirty = true;
     st._linksDirty = true;
-    drawLinks(st);
-    zoomToFit(st);
 
     // Restart simulation in a "cooled" state (for drag interactions only)
-    // alpha is near 0, so it won't move nodes — but drag can reheat it
     st.simulation
       .alpha(0.001)
       .alphaTarget(0)
