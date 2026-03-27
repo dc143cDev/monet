@@ -890,6 +890,7 @@ export default function NeuralMap() {
         world.position.x += (st._zoomCursorX || 0) - newScreenPos.x;
         world.position.y += (st._zoomCursorY || 0) - newScreenPos.y;
         updateLOD(st);
+        st._clustersDirty = true; // redraw clusters with zoom-proportional alpha
         requestAnimationFrame(animateZoom);
       }
 
@@ -2159,8 +2160,10 @@ function updateFrame(st) {
 
       const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
       const baseAlpha = isDarkTheme() ? 0.35 : 0.30;
-      const clusterAlpha = Math.max(0.08, baseAlpha - depth * 0.05);
-      const lineWidth = Math.max(0.5, 1.5 - depth * 0.2) / scale;
+      // Zoom-proportional: deep clusters become more visible when zoomed in
+      const zoomBoost = Math.max(0, Math.min(0.25, (scale - 0.5) * depth * 0.08));
+      const clusterAlpha = Math.max(0.08, baseAlpha - depth * 0.05 + zoomBoost);
+      const lineWidth = Math.max(0.5, 1.5 - depth * 0.15 + zoomBoost * 2) / scale;
       const dashLen = (4 + depth) / scale;
       drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
     }
@@ -2189,9 +2192,11 @@ function updateFrame(st) {
       const depthScale = Math.max(0.35, 2.5 * Math.pow(0.55, depth));
       const lblScale = (42 / 48) * depthScale;
 
-      // Alpha: exponential decay with depth
-      const depthAlpha = baseLblAlpha * Math.max(0.25, 1.4 * Math.pow(0.7, depth));
-      const labelAlpha = Math.max(0, Math.min(depthAlpha, depthAlpha * (1 - (scale - 0.5) / 1.5)));
+      // Alpha: exponential decay with depth + zoom-proportional boost for deep clusters
+      const depthDecay = Math.max(0.25, 1.4 * Math.pow(0.7, depth));
+      const zoomLblBoost = depth > 0 ? Math.max(0, Math.min(0.6, (scale - 0.6) * depth * 0.12)) : 0;
+      const depthAlpha = baseLblAlpha * Math.min(1.0, depthDecay + zoomLblBoost);
+      const labelAlpha = Math.max(0, Math.min(depthAlpha, depthAlpha * (1 - Math.max(0, (0.5 - scale)) / 0.5)));
 
       // Color: top-level = theme color, deeper = dominant file color
       const isTopLevel = depth === 0 || dir === '_root';
@@ -2223,7 +2228,13 @@ function updateFrame(st) {
       lbl.position.set(cx, cy + yOffset);
       lbl._baseAlpha = labelAlpha;
       if (!st._hoveredRef?.current) {
-        lbl.alpha = labelAlpha;
+        // Smooth lerp toward target alpha (prevents jarring pop on zoom)
+        const diff = labelAlpha - lbl.alpha;
+        if (Math.abs(diff) > 0.005) {
+          lbl.alpha += diff * 0.12;
+        } else {
+          lbl.alpha = labelAlpha;
+        }
       }
       lbl.visible = lbl.alpha > 0.01 || (st._hoveredRef?.current != null);
     }

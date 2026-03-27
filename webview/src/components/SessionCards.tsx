@@ -11,7 +11,7 @@
  * - Elapsed time
  */
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useGraph, SessionInfo, FileActivity } from '../stores/useGraph';
 
 // Claude mascot SVG (octopus/jellyfish shape — simplified path)
@@ -53,12 +53,23 @@ function getLastActivity(sessionId: string, activities: FileActivity[]): FileAct
   return null;
 }
 
+function getSessionHistory(sessionId: string, activities: FileActivity[]): FileActivity[] {
+  return activities.filter(a => a.sessionId === sessionId);
+}
+
+function formatTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 export default function SessionCards() {
   const sessions = useGraph(s => s.sessions);
   const fileActivity = useGraph(s => s.fileActivity);
   const thinkingSessions = useGraph(s => s.thinkingSessions);
   const focusedSession = useGraph(s => s.focusedSession);
   const setFocusedSession = useGraph(s => s.setFocusedSession);
+
+  const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
 
   // Force re-render every 2s for elapsed time
   const [, setTick] = useState(0);
@@ -69,20 +80,57 @@ export default function SessionCards() {
 
   const sessionList = useMemo(() => {
     return Array.from(sessions.values()).sort((a, b) => {
-      // Active first, then by startedAt
       if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
       return b.startedAt - a.startedAt;
     });
   }, [sessions]);
 
+  // Hover: set focused session (for map highlight)
+  // But if any cards are expanded/pinned, don't clear focus on leave
   const handleMouseEnter = useCallback((id: string) => {
     setFocusedSession(id);
   }, [setFocusedSession]);
 
   const handleMouseLeave = useCallback(() => {
-    if (!focusedSession) return;
+    // If expanded cards exist, keep the last-hovered or first expanded focused
+    if (expandedSessions.size > 0) return;
     setFocusedSession(null);
-  }, [focusedSession, setFocusedSession]);
+  }, [expandedSessions, setFocusedSession]);
+
+  // Click: toggle expansion + pin highlight
+  const handleClick = useCallback((id: string) => {
+    setExpandedSessions(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      // Update focus: if any expanded, focus the clicked one
+      if (next.size > 0) {
+        setFocusedSession(id);
+      } else {
+        setFocusedSession(null);
+      }
+      return next;
+    });
+  }, [setFocusedSession]);
+
+  // Close expanded card (X button)
+  const handleClose = useCallback((e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    setExpandedSessions(prev => {
+      const next = new Set(prev);
+      next.delete(id);
+      if (next.size === 0) {
+        setFocusedSession(null);
+      } else {
+        // Focus remaining expanded card
+        setFocusedSession(next.values().next().value);
+      }
+      return next;
+    });
+  }, [setFocusedSession]);
 
   if (sessionList.length === 0) return null;
 
@@ -93,20 +141,23 @@ export default function SessionCards() {
           const lastAct = getLastActivity(session.id, fileActivity);
           const isThinking = thinkingSessions.has(session.id);
           const isFocused = focusedSession === session.id;
+          const isExpanded = expandedSessions.has(session.id);
+          const isPinned = isExpanded; // pinned = expanded (highlight stays)
           const color = session.color || '#3b82f6';
 
           return (
             <div
               key={session.id}
-              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''}`}
+              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused || isPinned ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''}`}
               style={{ '--session-color': color } as React.CSSProperties}
               onMouseEnter={() => handleMouseEnter(session.id)}
               onMouseLeave={handleMouseLeave}
+              onClick={() => handleClick(session.id)}
             >
               {/* Top accent bar */}
               <div className="session-card-accent" style={{ background: color }} />
 
-              {/* Header: mascot + name */}
+              {/* Header: mascot + name + close button if expanded */}
               <div className="session-card-header">
                 <span className="session-mascot" style={{ color }}>
                   {CLAUDE_MASCOT}
@@ -121,9 +172,13 @@ export default function SessionCards() {
                     <span className="session-model">{shortModel(session.model)}</span>
                   )}
                 </div>
-                <span className={`session-status ${session.isActive ? 'active' : 'ended'}`}>
-                  {session.isActive ? (isThinking ? 'thinking' : 'active') : 'ended'}
-                </span>
+                {isExpanded ? (
+                  <button className="session-close-btn" onClick={(e) => handleClose(e, session.id)}>{'\u00d7'}</button>
+                ) : (
+                  <span className={`session-status ${session.isActive ? 'active' : 'ended'}`}>
+                    {session.isActive ? (isThinking ? 'thinking' : 'active') : 'ended'}
+                  </span>
+                )}
               </div>
 
               {/* Current activity */}
@@ -143,9 +198,27 @@ export default function SessionCards() {
                 <div className="session-subagents">
                   {session.subAgents.map(agent => (
                     <span key={agent.id} className="session-subagent-badge">
-                      ⑂ {shortModel(agent.model) || 'sub'} ({agent.toolCount})
+                      {'\u2442'} {shortModel(agent.model) || 'sub'} ({agent.toolCount})
                     </span>
                   ))}
+                </div>
+              )}
+
+              {/* Expanded: activity history */}
+              {isExpanded && (
+                <div className="session-history-container">
+                  <div className="session-history-scroll">
+                    {getSessionHistory(session.id, fileActivity).slice().reverse().map((act, i) => (
+                      <div key={`${act.timestamp}-${i}`} className="session-history-item">
+                        <span className="session-history-time">{formatTime(act.timestamp)}</span>
+                        <span className="session-history-action">{ACTION_LABELS[act.action] || act.action}</span>
+                        <span className="session-history-file">{act.files[0] || act.toolInput?.slice(0, 30) || ''}</span>
+                      </div>
+                    ))}
+                    {getSessionHistory(session.id, fileActivity).length === 0 && (
+                      <div className="session-history-empty">No activity yet</div>
+                    )}
+                  </div>
                 </div>
               )}
 
