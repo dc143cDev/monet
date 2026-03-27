@@ -2348,9 +2348,6 @@ function updateFrame(st) {
       }
       const focusMult = isFocusedTeam ? 1.0 : 0.03; // nearly invisible non-focused trails
 
-      // Dash flow animation: offset moves over time (tail→head direction)
-      const dashOffset = isAlive ? (now / 400) % 20 : 0; // 20px dash period, flows when alive
-
       for (let i = 0; i < segCount; i++) {
         const fromEntry = trail[i], toEntry = trail[i + 1];
         const fromId = fromEntry.nodeId || fromEntry;  // backward compat
@@ -2378,23 +2375,15 @@ function updateFrame(st) {
         const fullDx = tn.x - fn.x, fullDy = tn.y - fn.y;
         const endX = fn.x + fullDx * drawProgress;
         const endY = fn.y + fullDy * drawProgress;
-        const dx = endX - fn.x, dy = endY - fn.y;
-        const len = Math.sqrt(dx * dx + dy * dy);
-        if (len < 1) continue;
-        const ux = dx / len, uy = dy / len;
-        const dashLen = 8, gapLen = 6;
-        const period = dashLen + gapLen;
 
-        let d = isAlive ? ((dashOffset * recency) % period) : 0;
-        while (d < len) {
-          const segStart = d;
-          const segEnd = Math.min(d + dashLen, len);
-          if (segEnd > segStart) {
-            st.trailGfx.moveTo(fn.x + ux * segStart, fn.y + uy * segStart);
-            st.trailGfx.lineTo(fn.x + ux * segEnd, fn.y + uy * segEnd);
-          }
-          d += period;
-        }
+        // Solid glowing line (distinct from dashed cluster boundaries and thin node edges)
+        // Outer glow pass (wider, more transparent)
+        st.trailGfx.moveTo(fn.x, fn.y);
+        st.trailGfx.lineTo(endX, endY);
+        st.trailGfx.stroke({ width: width + 3, color, alpha: alpha * 0.2 });
+        // Core line (solid, bright)
+        st.trailGfx.moveTo(fn.x, fn.y);
+        st.trailGfx.lineTo(endX, endY);
         st.trailGfx.stroke({ width, color, alpha });
       }
 

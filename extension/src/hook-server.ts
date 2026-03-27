@@ -30,7 +30,7 @@ const BASH_FILE_PATTERNS: Array<{ re: RegExp; action: FileActivity['action'] }> 
 
 const GIT_COMMAND_RE = /^git\s+(.+)/;
 
-function extractFiles(hookEvent: HookEvent): string[] {
+function extractFiles(hookEvent: HookEvent, projectPath?: string): string[] {
   const input = hookEvent.tool_input;
   if (!input) return [];
 
@@ -54,15 +54,20 @@ function extractFiles(hookEvent: HookEvent): string[] {
   // Grep/Glob with tool_response containing matched files
   if (hookEvent.tool_response) {
     const resp = hookEvent.tool_response;
-    // tool_response.filePaths or matched file list
     if (Array.isArray(resp.filePaths)) {
       files.push(...resp.filePaths.slice(0, 20));
     }
   }
 
   const cwd = hookEvent.cwd || '';
+  const projPrefix = projectPath ? projectPath.replace(/\/+$/, '') + '/' : '';
   return files.map(f => {
-    if (f.startsWith(cwd)) {
+    // Prefer project path for relativization (handles external CLI sessions)
+    if (projPrefix && f.startsWith(projPrefix)) {
+      return f.slice(projPrefix.length);
+    }
+    // Fallback: strip cwd (local sessions)
+    if (cwd && f.startsWith(cwd)) {
       f = f.slice(cwd.length);
     }
     return f.replace(/^[/\\]+/, '');
@@ -70,7 +75,7 @@ function extractFiles(hookEvent: HookEvent): string[] {
 }
 
 /** Parse Bash command for file access or git operations */
-function parseBashCommand(cmd: string, cwd: string): { action: FileActivity['action']; files: string[] } | null {
+function parseBashCommand(cmd: string, cwd: string, projectPath?: string): { action: FileActivity['action']; files: string[] } | null {
   const trimmed = cmd.trim();
 
   // Git commands → 'git' action
@@ -82,7 +87,7 @@ function parseBashCommand(cmd: string, cwd: string): { action: FileActivity['act
     if (pathMatch) {
       files.push(...pathMatch[1].split(/\s+/).filter(Boolean));
     }
-    return { action: 'git', files: normalizePaths(files, cwd) };
+    return { action: 'git', files: normalizePaths(files, cwd, projectPath) };
   }
 
   // File access commands
@@ -90,21 +95,23 @@ function parseBashCommand(cmd: string, cwd: string): { action: FileActivity['act
     const match = re.exec(trimmed);
     if (match) {
       const args = match[1].split(/\s+/).filter(a => !a.startsWith('-'));
-      return { action, files: normalizePaths(args.slice(0, 5), cwd) };
+      return { action, files: normalizePaths(args.slice(0, 5), cwd, projectPath) };
     }
   }
 
   return null;
 }
 
-function normalizePaths(paths: string[], cwd: string): string[] {
+function normalizePaths(paths: string[], cwd: string, projectPath?: string): string[] {
+  const projPrefix = projectPath ? projectPath.replace(/\/+$/, '') + '/' : '';
   return paths.map(f => {
-    if (f.startsWith(cwd)) f = f.slice(cwd.length);
+    if (projPrefix && f.startsWith(projPrefix)) return f.slice(projPrefix.length);
+    if (cwd && f.startsWith(cwd)) f = f.slice(cwd.length);
     return f.replace(/^[/\\]+/, '');
   }).filter(Boolean);
 }
 
-function normalizeHookEvent(hookEvent: HookEvent): FileActivity | null {
+function normalizeHookEvent(hookEvent: HookEvent, projectPath?: string): FileActivity | null {
   const toolName = hookEvent.tool_name;
   if (!toolName) return null;
 
@@ -118,7 +125,7 @@ function normalizeHookEvent(hookEvent: HookEvent): FileActivity | null {
   if (toolName === 'Bash') {
     const cmd = typeof hookEvent.tool_input?.command === 'string'
       ? hookEvent.tool_input.command : '';
-    const bashResult = parseBashCommand(cmd, cwd);
+    const bashResult = parseBashCommand(cmd, cwd, projectPath);
     if (bashResult) {
       return {
         sessionId,
@@ -137,21 +144,26 @@ function normalizeHookEvent(hookEvent: HookEvent): FileActivity | null {
   const action = TOOL_ACTION_MAP[toolName];
   if (!action) return null;
 
-  const files = extractFiles(hookEvent);
+  const files = extractFiles(hookEvent, projectPath);
 
   // For Glob/Grep with no resolved files: use tool_input.path as directory hint
   if (files.length === 0 && (toolName === 'Glob' || toolName === 'Grep')) {
     const inputPath = hookEvent.tool_input?.path;
     if (typeof inputPath === 'string') {
       if (inputPath === '.' || inputPath === './') {
-        // Whole-project scan → use '_root' sentinel (NeuralMap handles this)
         files.push('_root');
       } else {
-        const rel = inputPath.startsWith(cwd) ? inputPath.slice(cwd.length).replace(/^\/+/, '') : inputPath;
+        // Relativize against projectPath first, then cwd
+        const projPrefix = projectPath ? projectPath.replace(/\/+$/, '') + '/' : '';
+        let rel = inputPath;
+        if (projPrefix && inputPath.startsWith(projPrefix)) {
+          rel = inputPath.slice(projPrefix.length);
+        } else if (inputPath.startsWith(cwd)) {
+          rel = inputPath.slice(cwd.length).replace(/^\/+/, '');
+        }
         if (rel) files.push(rel);
       }
     } else {
-      // No path at all → whole-project scan
       files.push('_root');
     }
   }
@@ -188,6 +200,7 @@ export class HookServer {
   private onActivity: HookEventHandler;
   private onSession: SessionEventHandler;
   private projectPath = '';
+  private _externalSessions = new Set<string>(); // sessions launched elsewhere but touching our files
 
   constructor(onActivity: HookEventHandler, onSession: SessionEventHandler) {
     this.onActivity = onActivity;
@@ -203,6 +216,18 @@ export class HookServer {
   private isThisProject(cwd?: string): boolean {
     if (!this.projectPath || !cwd) return true;
     return cwd.replace(/\/+$/, '').startsWith(this.projectPath);
+  }
+
+  /** Check if any file paths in tool_input reference this project.
+   *  Catches CLI-launched sessions working on project files from a different cwd. */
+  private hasProjectFiles(event: HookEvent): boolean {
+    if (!this.projectPath || !event.tool_input) return false;
+    const input = event.tool_input;
+    for (const key of ['file_path', 'path', 'command']) {
+      const val = input[key];
+      if (typeof val === 'string' && val.includes(this.projectPath)) return true;
+    }
+    return false;
   }
 
   get port(): number {
@@ -263,24 +288,37 @@ export class HookServer {
   private handleHookEvent(event: HookEvent): void {
     const eventName = event.hook_event_name;
 
-    // Filter: only process events from this project
-    // For SessionStart/End: cwd may be missing — require strict match or defer to first tool use
-    if (event.cwd && !this.isThisProject(event.cwd)) return;
+    // Filter: accept events that match this project by cwd OR by file paths.
+    // This catches CLI sessions launched elsewhere but working on project files.
+    const cwdMatch = !event.cwd || this.isThisProject(event.cwd);
+    const fileMatch = this.hasProjectFiles(event);
+    // Track which external sessions have touched our project files
+    if (!cwdMatch && fileMatch) {
+      this._externalSessions.add(event.session_id);
+    }
+    const isKnownExternal = this._externalSessions.has(event.session_id);
 
     if (eventName === 'SessionStart') {
-      // Only register if cwd confirms this project (otherwise ensureSession catches it on first tool use)
-      if (!event.cwd || !this.isThisProject(event.cwd)) return;
-      this.onSession({ type: 'start', sessionId: event.session_id, agentId: event.agent_id });
+      // Accept if cwd matches (local session)
+      if (cwdMatch && event.cwd) {
+        this.onSession({ type: 'start', sessionId: event.session_id, agentId: event.agent_id });
+      }
+      // External sessions get auto-registered on first file-activity via ensureSession
       return;
     }
     if (eventName === 'SessionEnd' || eventName === 'Stop') {
-      if (!event.cwd || !this.isThisProject(event.cwd)) return;
-      this.onSession({ type: 'end', sessionId: event.session_id });
+      if (cwdMatch || isKnownExternal) {
+        this.onSession({ type: 'end', sessionId: event.session_id });
+        this._externalSessions.delete(event.session_id);
+      }
       return;
     }
 
+    // PostToolUse/PreToolUse: accept if cwd matches OR file paths reference this project
+    if (!cwdMatch && !fileMatch && !isKnownExternal) return;
+
     if (eventName === 'PostToolUse' || eventName === 'PreToolUse') {
-      const activity = normalizeHookEvent(event);
+      const activity = normalizeHookEvent(event, this.projectPath);
       if (activity) {
         this.onActivity(activity);
       }
@@ -294,7 +332,7 @@ export class HookServer {
         taskName: `Claude (${sid.slice(0, 8)})`,
         toolName: 'persisted',
         action: 'persisted',
-        files: extractFiles(event),
+        files: extractFiles(event, this.projectPath),
         timestamp: Date.now(),
       });
     }
