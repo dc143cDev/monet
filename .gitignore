@@ -1,0 +1,27 @@
+node_modules/
+
+# Build output
+extension/dist/
+extension/media/
+webview/dist/
+*.vsix
+
+# Runtime
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# Environment
+.env
+.env.*
+
+# Logs
+npm-debug.log*
+*.pid

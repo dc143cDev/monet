@@ -1,0 +1,310 @@
+/**
+ * hook-server.ts — HTTP server that receives Claude Code hook events.
+ *
+ * Claude Code hooks (PostToolUse, PreToolUse, etc.) POST JSON to this server.
+ * Events are normalized into FileActivity and forwarded to the WebView.
+ */
+
+import * as http from 'http';
+import { HookEvent, FileActivity } from './types';
+
+export type HookEventHandler = (activity: FileActivity) => void;
+export type SessionEventHandler = (event: { type: 'start' | 'end' | 'thinking'; sessionId: string; agentId?: string }) => void;
+
+// Map tool names to action types
+const TOOL_ACTION_MAP: Record<string, FileActivity['action']> = {
+  Read: 'read',
+  Edit: 'edit',
+  Write: 'write',
+  Bash: 'bash',
+  Glob: 'glob',
+  Grep: 'grep',
+};
+
+// Bash commands that access files
+const BASH_FILE_PATTERNS: Array<{ re: RegExp; action: FileActivity['action'] }> = [
+  { re: /^(?:cat|head|tail|less|more)\s+(.+)/,   action: 'read' },
+  { re: /^(?:ls|tree|find|du)\s+(.+)/,           action: 'read' },
+  { re: /^(?:mv|cp|rm|mkdir|touch|chmod)\s+(.+)/, action: 'write' },
+];
+
+const GIT_COMMAND_RE = /^git\s+(.+)/;
+
+function extractFiles(hookEvent: HookEvent): string[] {
+  const input = hookEvent.tool_input;
+  if (!input) return [];
+
+  const files: string[] = [];
+  const toolName = hookEvent.tool_name || '';
+
+  if (typeof input.file_path === 'string') {
+    files.push(input.file_path);
+  }
+  if (typeof input.path === 'string' && input.path !== '.') {
+    files.push(input.path);
+  }
+  if (typeof input.pattern === 'string' && !input.path) {
+    // For Glob: extract directory prefix from pattern (e.g. "src/**/*.ts" → "src")
+    if (toolName === 'Glob') {
+      const globDir = input.pattern.replace(/[*?{}\[\]]+.*$/, '').replace(/\/+$/, '');
+      if (globDir) files.push(globDir);
+    }
+  }
+
+  // Grep/Glob with tool_response containing matched files
+  if (hookEvent.tool_response) {
+    const resp = hookEvent.tool_response;
+    // tool_response.filePaths or matched file list
+    if (Array.isArray(resp.filePaths)) {
+      files.push(...resp.filePaths.slice(0, 20));
+    }
+  }
+
+  const cwd = hookEvent.cwd || '';
+  return files.map(f => {
+    if (f.startsWith(cwd)) {
+      f = f.slice(cwd.length);
+    }
+    return f.replace(/^[/\\]+/, '');
+  }).filter(Boolean);
+}
+
+/** Parse Bash command for file access or git operations */
+function parseBashCommand(cmd: string, cwd: string): { action: FileActivity['action']; files: string[] } | null {
+  const trimmed = cmd.trim();
+
+  // Git commands → 'git' action
+  const gitMatch = GIT_COMMAND_RE.exec(trimmed);
+  if (gitMatch) {
+    const gitArgs = gitMatch[1];
+    const files: string[] = [];
+    const pathMatch = gitArgs.match(/--\s+(.+)$/);
+    if (pathMatch) {
+      files.push(...pathMatch[1].split(/\s+/).filter(Boolean));
+    }
+    return { action: 'git', files: normalizePaths(files, cwd) };
+  }
+
+  // File access commands
+  for (const { re, action } of BASH_FILE_PATTERNS) {
+    const match = re.exec(trimmed);
+    if (match) {
+      const args = match[1].split(/\s+/).filter(a => !a.startsWith('-'));
+      return { action, files: normalizePaths(args.slice(0, 5), cwd) };
+    }
+  }
+
+  return null;
+}
+
+function normalizePaths(paths: string[], cwd: string): string[] {
+  return paths.map(f => {
+    if (f.startsWith(cwd)) f = f.slice(cwd.length);
+    return f.replace(/^[/\\]+/, '');
+  }).filter(Boolean);
+}
+
+function normalizeHookEvent(hookEvent: HookEvent): FileActivity | null {
+  const toolName = hookEvent.tool_name;
+  if (!toolName) return null;
+
+  const sessionId = hookEvent.session_id || 'unknown';
+  const cwd = hookEvent.cwd || '';
+  const agentId = hookEvent.agent_id || undefined;
+  // Sub-agents get their own taskId for independent animation tracking
+  const taskId = agentId ? `${sessionId}:${agentId}` : sessionId;
+
+  // Special handling for Bash: detect git commands and file access
+  if (toolName === 'Bash') {
+    const cmd = typeof hookEvent.tool_input?.command === 'string'
+      ? hookEvent.tool_input.command : '';
+    const bashResult = parseBashCommand(cmd, cwd);
+    if (bashResult) {
+      return {
+        sessionId,
+        taskId,
+        taskName: `Claude (${sessionId.slice(0, 8)})`,
+        toolName,
+        action: bashResult.action,
+        files: bashResult.files,
+        toolInput: cmd.slice(0, 200),
+        timestamp: Date.now(),
+        agentId,
+      };
+    }
+  }
+
+  const action = TOOL_ACTION_MAP[toolName];
+  if (!action) return null;
+
+  const files = extractFiles(hookEvent);
+
+  // For Glob/Grep with no resolved files: use tool_input.path as directory hint
+  if (files.length === 0 && (toolName === 'Glob' || toolName === 'Grep')) {
+    const inputPath = hookEvent.tool_input?.path;
+    if (typeof inputPath === 'string') {
+      if (inputPath === '.' || inputPath === './') {
+        // Whole-project scan → use '_root' sentinel (NeuralMap handles this)
+        files.push('_root');
+      } else {
+        const rel = inputPath.startsWith(cwd) ? inputPath.slice(cwd.length).replace(/^\/+/, '') : inputPath;
+        if (rel) files.push(rel);
+      }
+    } else {
+      // No path at all → whole-project scan
+      files.push('_root');
+    }
+  }
+
+  return {
+    sessionId,
+    taskId,
+    taskName: `Claude (${sessionId.slice(0, 8)})`,
+    toolName,
+    action,
+    files,
+    toolInput: summarizeInput(toolName, hookEvent.tool_input),
+    timestamp: Date.now(),
+    agentId,
+  };
+}
+
+function summarizeInput(tool: string, input?: Record<string, unknown>): string {
+  if (!input) return '';
+  switch (tool) {
+    case 'Read': return String(input.file_path || '');
+    case 'Edit': return String(input.file_path || '');
+    case 'Write': return String(input.file_path || '');
+    case 'Bash': return String(input.command || '').slice(0, 200);
+    case 'Glob': return String(input.pattern || '');
+    case 'Grep': return `${input.pattern || ''} ${input.path || ''}`.trim();
+    default: return '';
+  }
+}
+
+export class HookServer {
+  private server: http.Server | null = null;
+  private _port = 0;
+  private onActivity: HookEventHandler;
+  private onSession: SessionEventHandler;
+  private projectPath = '';
+
+  constructor(onActivity: HookEventHandler, onSession: SessionEventHandler) {
+    this.onActivity = onActivity;
+    this.onSession = onSession;
+  }
+
+  /** Set workspace path for project filtering */
+  setProjectPath(path: string): void {
+    this.projectPath = path.replace(/\/+$/, '');
+  }
+
+  /** Check if event cwd matches this project */
+  private isThisProject(cwd?: string): boolean {
+    if (!this.projectPath || !cwd) return true;
+    return cwd.replace(/\/+$/, '').startsWith(this.projectPath);
+  }
+
+  get port(): number {
+    return this._port;
+  }
+
+  async start(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server = http.createServer((req, res) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+        if (req.method === 'OPTIONS') {
+          res.writeHead(200);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && req.url === '/hook') {
+          let body = '';
+          req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+          req.on('end', () => {
+            try {
+              const hookEvent: HookEvent = JSON.parse(body);
+              this.handleHookEvent(hookEvent);
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end('{}');
+            } catch {
+              res.writeHead(400);
+              res.end('Invalid JSON');
+            }
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, port: this._port }));
+          return;
+        }
+
+        res.writeHead(404);
+        res.end('Not Found');
+      });
+
+      this.server.listen(0, '127.0.0.1', () => {
+        const addr = this.server!.address();
+        this._port = typeof addr === 'object' && addr ? addr.port : 0;
+        console.log(`[Monet] Hook server listening on 127.0.0.1:${this._port}`);
+        resolve(this._port);
+      });
+
+      this.server.on('error', reject);
+    });
+  }
+
+  private handleHookEvent(event: HookEvent): void {
+    const eventName = event.hook_event_name;
+
+    // Filter: only process events from this project
+    // For SessionStart/End: cwd may be missing — require strict match or defer to first tool use
+    if (event.cwd && !this.isThisProject(event.cwd)) return;
+
+    if (eventName === 'SessionStart') {
+      // Only register if cwd confirms this project (otherwise ensureSession catches it on first tool use)
+      if (!event.cwd || !this.isThisProject(event.cwd)) return;
+      this.onSession({ type: 'start', sessionId: event.session_id, agentId: event.agent_id });
+      return;
+    }
+    if (eventName === 'SessionEnd' || eventName === 'Stop') {
+      if (!event.cwd || !this.isThisProject(event.cwd)) return;
+      this.onSession({ type: 'end', sessionId: event.session_id });
+      return;
+    }
+
+    if (eventName === 'PostToolUse' || eventName === 'PreToolUse') {
+      const activity = normalizeHookEvent(event);
+      if (activity) {
+        this.onActivity(activity);
+      }
+    }
+
+    if (eventName === 'FileChanged') {
+      const sid = event.session_id || 'unknown';
+      this.onActivity({
+        sessionId: sid,
+        taskId: sid,
+        taskName: `Claude (${sid.slice(0, 8)})`,
+        toolName: 'persisted',
+        action: 'persisted',
+        files: extractFiles(event),
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  stop(): void {
+    if (this.server) {
+      this.server.close();
+      this.server = null;
+      this._port = 0;
+    }
+  }
+}

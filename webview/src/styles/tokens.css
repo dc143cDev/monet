@@ -1,0 +1,17 @@
+/* Monet Neural Map — Design Tokens */
+/* Inherits VSCode theme colors via CSS variables when in WebView */
+
+:root {
+  --bg-primary: var(--vscode-editor-background, #ffffff);
+  --bg-secondary: var(--vscode-sideBar-background, #fafafa);
+  --bg-surface: var(--vscode-input-background, #f4f4f5);
+  --text-primary: var(--vscode-editor-foreground, #18181b);
+  --text-secondary: var(--vscode-descriptionForeground, #71717a);
+  --text-muted: var(--vscode-disabledForeground, #a1a1aa);
+  --text-accent: var(--vscode-textLink-foreground, #2563eb);
+  --border-primary: var(--vscode-widget-border, #e4e4e7);
+  --font-sans: var(--vscode-font-family, system-ui, sans-serif);
+  --font-mono: var(--vscode-editor-font-family, 'JetBrains Mono', monospace);
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}

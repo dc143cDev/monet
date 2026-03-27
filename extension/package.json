@@ -1,0 +1,59 @@
+{
+  "name": "monet",
+  "displayName": "Monet — Neural Map",
+  "description": "Real-time visualization of AI coding agent activity. See your codebase as a living neural map.",
+  "version": "0.1.0",
+  "publisher": "studiocrimson",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "claude",
+    "claude-code",
+    "ai",
+    "visualization",
+    "graph",
+    "neural-map",
+    "agentic-coding"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "monet.showNeuralMap",
+        "title": "Monet: Show Neural Map"
+      },
+      {
+        "command": "monet.setupHooks",
+        "title": "Monet: Configure Claude Code Hooks"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "monet.showNeuralMap",
+        "key": "ctrl+shift+m",
+        "mac": "cmd+shift+m"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.js",
+    "build:watch": "node esbuild.js --watch",
+    "lint": "eslint src/"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.5.0"
+  }
+}

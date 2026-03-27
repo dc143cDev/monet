@@ -1,0 +1,567 @@
+/**
+ * jsonl-watcher.ts — Watch Claude Code JSONL session files for real-time activity.
+ *
+ * Two responsibilities:
+ * 1. File activity tracking (tool_use blocks → FileActivity events)
+ * 2. Session metadata extraction (model, first prompt, sub-agents, permissionMode)
+ *
+ * Watches ~/.claude/projects/{encoded-path}/{session-id}.jsonl
+ * Each line is a JSON event appended in real-time during a session.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import { FileActivity, SessionInfo, SubAgentInfo } from './types';
+
+export type JsonlActivityHandler = (activity: FileActivity) => void;
+export type JsonlSessionHandler = (session: SessionInfo) => void;
+
+const CLAUDE_DIR = path.join(os.homedir(), '.claude', 'projects');
+
+// Map tool names from JSONL format
+const TOOL_MAP: Record<string, FileActivity['action']> = {
+  Read: 'read', Edit: 'edit', Write: 'write',
+  Bash: 'bash', Glob: 'glob', Grep: 'grep',
+};
+
+// Bash commands that access files in ways we want to visualize
+const BASH_FILE_PATTERNS: Array<{ re: RegExp; action: FileActivity['action'] }> = [
+  { re: /^(?:cat|head|tail|less|more)\s+(.+)/,   action: 'read' },
+  { re: /^(?:ls|tree|find|du)\s+(.+)/,           action: 'read' },
+  { re: /^(?:mv|cp|rm|mkdir|touch|chmod)\s+(.+)/, action: 'write' },
+];
+
+// Git commands get their own action type
+const GIT_COMMAND_RE = /^git\s+(.+)/;
+
+/** Per-session metadata accumulator */
+interface SessionMeta {
+  id: string;
+  model?: string;
+  firstPrompt?: string;
+  permissionMode?: string;
+  subAgents: Map<string, SubAgentInfo>;
+  startedAt: number;
+  lastActivity: number;
+  dirty: boolean;  // needs to be sent to WebView
+}
+
+export class JsonlWatcher {
+  private watchers = new Map<string, fs.FSWatcher>();
+  private filePositions = new Map<string, number>();
+  private onActivity: JsonlActivityHandler;
+  private onSession: JsonlSessionHandler | null = null;
+  private dirWatcher: fs.FSWatcher | null = null;
+  private sessionMeta = new Map<string, SessionMeta>();
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  constructor(onActivity: JsonlActivityHandler, onSession?: JsonlSessionHandler) {
+    this.onActivity = onActivity;
+    this.onSession = onSession || null;
+
+    // Periodically flush dirty session metadata to WebView
+    this.flushTimer = setInterval(() => this.flushDirtySessions(), 2000);
+  }
+
+  watchProject(projectPath: string): void {
+    const encoded = this.encodeProjectPath(projectPath);
+    const projectDir = path.join(CLAUDE_DIR, encoded);
+
+    if (!fs.existsSync(projectDir)) {
+      this.watchForProjectDir(projectDir);
+      return;
+    }
+
+    this.watchDirectory(projectDir);
+  }
+
+  watchAll(): void {
+    if (!fs.existsSync(CLAUDE_DIR)) return;
+
+    try {
+      const entries = fs.readdirSync(CLAUDE_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          this.watchDirectory(path.join(CLAUDE_DIR, entry.name));
+        }
+      }
+
+      this.dirWatcher = fs.watch(CLAUDE_DIR, (eventType, filename) => {
+        if (eventType === 'rename' && filename) {
+          const dirPath = path.join(CLAUDE_DIR, filename);
+          if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
+            this.watchDirectory(dirPath);
+          }
+        }
+      });
+    } catch {
+      // ~/.claude/projects/ may not exist yet
+    }
+  }
+
+  /** Get current session metadata (for WebView initialization) */
+  getActiveSessions(): SessionInfo[] {
+    const sessions: SessionInfo[] = [];
+    for (const meta of this.sessionMeta.values()) {
+      sessions.push(this.metaToSessionInfo(meta));
+    }
+    return sessions;
+  }
+
+  private watchDirectory(dir: string): void {
+    if (this.watchers.has(dir)) return;
+
+    try {
+      // Only watch RECENTLY modified files (last 10 minutes), not all history
+      const cutoff = Date.now() - 10 * 60 * 1000;
+      const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'));
+      for (const file of files) {
+        const filePath = path.join(dir, file);
+        try {
+          const stat = fs.statSync(filePath);
+          if (stat.mtimeMs > cutoff) {
+            this.watchFile(filePath);
+          }
+        } catch { /* skip */ }
+      }
+
+      // Also scan subagents/ directories for active sub-agent JSONL files
+      const subagentsParents = fs.readdirSync(dir, { withFileTypes: true })
+        .filter(d => d.isDirectory());
+      for (const parent of subagentsParents) {
+        const subDir = path.join(dir, parent.name, 'subagents');
+        if (fs.existsSync(subDir)) {
+          const subFiles = fs.readdirSync(subDir).filter(f => f.endsWith('.jsonl'));
+          for (const sf of subFiles) {
+            const sfPath = path.join(subDir, sf);
+            try {
+              const stat = fs.statSync(sfPath);
+              if (stat.mtimeMs > cutoff) {
+                this.watchFile(sfPath);
+              }
+            } catch { /* skip */ }
+          }
+        }
+      }
+
+      // Watch for NEW files (future sessions)
+      const watcher = fs.watch(dir, { recursive: false }, (eventType, filename) => {
+        if (filename?.endsWith('.jsonl')) {
+          const filePath = path.join(dir, filename);
+          if (fs.existsSync(filePath)) {
+            this.watchFile(filePath);
+          }
+        }
+      });
+      this.watchers.set(dir, watcher);
+    } catch {
+      // Permission error or directory deleted
+    }
+  }
+
+  private watchFile(filePath: string): void {
+    if (this.watchers.has(filePath)) return;
+
+    try {
+      const stat = fs.statSync(filePath);
+      // Start from current end — only process NEW lines going forward
+      this.filePositions.set(filePath, stat.size);
+      // Extract metadata from tail of existing file (model, firstPrompt, permissionMode)
+      this.extractMetadataFromTail(filePath, stat.size);
+    } catch {
+      this.filePositions.set(filePath, 0);
+    }
+
+    const watcher = fs.watch(filePath, () => {
+      // Debounce: Claude CLI writes per-token, causing hundreds of events/sec
+      const existing = this.debounceTimers.get(filePath);
+      if (existing) clearTimeout(existing);
+      this.debounceTimers.set(filePath, setTimeout(() => {
+        this.debounceTimers.delete(filePath);
+        this.readNewLines(filePath);
+      }, 300));
+    });
+    this.watchers.set(filePath, watcher);
+  }
+
+  private readNewLines(filePath: string): void {
+    const prevPos = this.filePositions.get(filePath) || 0;
+
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size <= prevPos) return;
+
+      const fd = fs.openSync(filePath, 'r');
+      const buffer = Buffer.alloc(stat.size - prevPos);
+      fs.readSync(fd, buffer, 0, buffer.length, prevPos);
+      fs.closeSync(fd);
+
+      this.filePositions.set(filePath, stat.size);
+
+      const lines = buffer.toString('utf-8').split('\n').filter(Boolean);
+      for (const line of lines) {
+        try {
+          const event = JSON.parse(line);
+          this.processJsonlEvent(event, filePath);
+        } catch {
+          // Malformed JSON line — skip
+        }
+      }
+    } catch {
+      // File may have been deleted or locked
+    }
+  }
+
+  private processJsonlEvent(event: Record<string, unknown>, filePath: string): void {
+    const sessionId = path.basename(filePath, '.jsonl');
+    const msg = event as any;
+
+    // ── Session metadata extraction ──
+
+    // User messages: extract firstPrompt and permissionMode
+    if (msg.type === 'user' && msg.message?.role === 'user') {
+      const meta = this.ensureMeta(sessionId);
+
+      // First user message becomes session name
+      if (!meta.firstPrompt && typeof msg.message.content === 'string') {
+        meta.firstPrompt = msg.message.content.slice(0, 120);
+        meta.dirty = true;
+      }
+
+      // Permission mode
+      if (msg.permissionMode && !meta.permissionMode) {
+        meta.permissionMode = String(msg.permissionMode);
+        meta.dirty = true;
+      }
+    }
+
+    // Assistant messages: extract model + detect sub-agents
+    if (msg.type === 'assistant' && msg.message) {
+      const meta = this.ensureMeta(sessionId);
+
+      // Model name (from first assistant message)
+      if (msg.message.model && !meta.model) {
+        meta.model = String(msg.message.model);
+        meta.dirty = true;
+      }
+
+      // Sub-agent detection: agentId present = sub-agent message
+      if (msg.agentId && typeof msg.agentId === 'string') {
+        const agentId = msg.agentId;
+        if (!meta.subAgents.has(agentId)) {
+          meta.subAgents.set(agentId, {
+            id: agentId,
+            model: msg.message.model ? String(msg.message.model) : undefined,
+            lastActivity: Date.now(),
+            toolCount: 0,
+          });
+          meta.dirty = true;
+        }
+        // Count tool uses by sub-agent
+        const agent = meta.subAgents.get(agentId)!;
+        if (Array.isArray(msg.message.content)) {
+          for (const block of msg.message.content) {
+            if (block.type === 'tool_use') agent.toolCount++;
+          }
+        }
+        agent.lastActivity = Date.now();
+      }
+
+      meta.lastActivity = Date.now();
+    }
+
+    // ── Tool use → FileActivity ──
+
+    if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
+      const content = msg.message.content;
+      const agentId = typeof msg.agentId === 'string' ? msg.agentId : undefined;
+
+      for (const block of content) {
+        if (block.type === 'tool_use') {
+          const toolName = block.name;
+          const input = block.input as Record<string, unknown> | undefined;
+
+          // Determine action — special handling for Bash (git, file access)
+          let action = TOOL_MAP[toolName];
+          let files: string[] = [];
+
+          if (toolName === 'Bash' && input?.command) {
+            const cmd = String(input.command).trim();
+            const bashResult = this.parseBashCommand(cmd);
+            if (bashResult) {
+              action = bashResult.action;
+              files = bashResult.files;
+            }
+          }
+
+          if (!action) continue; // Unknown tool — skip
+
+          // Standard file extraction
+          if (files.length === 0) {
+            if (input?.file_path) files.push(String(input.file_path));
+            if (input?.path) files.push(String(input.path));
+          }
+
+          this.onActivity({
+            sessionId,
+            taskId: sessionId,
+            taskName: this.getSessionName(sessionId),
+            toolName,
+            action,
+            files,
+            toolInput: this.summarize(toolName, input),
+            timestamp: Date.now(),
+            agentId,
+          });
+        }
+      }
+    }
+  }
+
+  /** Parse Bash commands for file access and git operations */
+  private parseBashCommand(cmd: string): { action: FileActivity['action']; files: string[] } | null {
+    // Git commands → 'git' action
+    const gitMatch = GIT_COMMAND_RE.exec(cmd);
+    if (gitMatch) {
+      // Extract file paths from git commands (diff, log, show, blame)
+      const gitArgs = gitMatch[1];
+      const files: string[] = [];
+      // git diff/log/show/blame often have file paths at the end
+      const pathMatch = gitArgs.match(/--\s+(.+)$/);
+      if (pathMatch) {
+        files.push(...pathMatch[1].split(/\s+/).filter(Boolean));
+      }
+      return { action: 'git', files };
+    }
+
+    // File access commands
+    for (const { re, action } of BASH_FILE_PATTERNS) {
+      const match = re.exec(cmd);
+      if (match) {
+        // Extract paths from args (strip flags)
+        const args = match[1].split(/\s+/).filter(a => !a.startsWith('-'));
+        return { action, files: args.slice(0, 5) }; // cap at 5 paths
+      }
+    }
+
+    return null;
+  }
+
+  private getSessionName(sessionId: string): string {
+    const meta = this.sessionMeta.get(sessionId);
+    if (meta?.firstPrompt) {
+      // Truncate to first sentence or 60 chars
+      const snippet = meta.firstPrompt.split(/[.\n]/)[0].slice(0, 60);
+      return snippet || `Claude (${sessionId.slice(0, 8)})`;
+    }
+    return `Claude (${sessionId.slice(0, 8)})`;
+  }
+
+  private ensureMeta(sessionId: string): SessionMeta {
+    if (!this.sessionMeta.has(sessionId)) {
+      this.sessionMeta.set(sessionId, {
+        id: sessionId,
+        subAgents: new Map(),
+        startedAt: Date.now(),
+        lastActivity: Date.now(),
+        dirty: true,
+      });
+    }
+    return this.sessionMeta.get(sessionId)!;
+  }
+
+  private metaToSessionInfo(meta: SessionMeta): SessionInfo {
+    return {
+      id: meta.id,
+      projectPath: '',
+      startedAt: meta.startedAt,
+      isActive: true,
+      model: meta.model,
+      firstPrompt: meta.firstPrompt,
+      permissionMode: meta.permissionMode,
+      subAgents: Array.from(meta.subAgents.values()),
+      lastActivity: meta.lastActivity,
+    };
+  }
+
+  /** Send dirty session metadata to WebView */
+  private flushDirtySessions(): void {
+    if (!this.onSession) return;
+    for (const meta of this.sessionMeta.values()) {
+      if (meta.dirty) {
+        meta.dirty = false;
+        this.onSession(this.metaToSessionInfo(meta));
+      }
+    }
+  }
+
+  /** Mark session as ended */
+  endSession(sessionId: string): void {
+    this.sessionMeta.delete(sessionId);
+  }
+
+  private summarize(tool: string, input?: Record<string, unknown>): string {
+    if (!input) return '';
+    switch (tool) {
+      case 'Read': case 'Edit': case 'Write':
+        return String(input.file_path || '');
+      case 'Bash':
+        return String(input.command || '').slice(0, 200);
+      case 'Glob':
+        return String(input.pattern || '');
+      case 'Grep':
+        return `${input.pattern || ''} ${input.path || ''}`.trim();
+      default:
+        return '';
+    }
+  }
+
+  private watchForProjectDir(dir: string): void {
+    const parent = path.dirname(dir);
+    if (!fs.existsSync(parent)) return;
+
+    const watcher = fs.watch(parent, (eventType, filename) => {
+      if (filename === path.basename(dir) && fs.existsSync(dir)) {
+        watcher.close();
+        this.watchDirectory(dir);
+      }
+    });
+  }
+
+  /** Read last ~50 lines of an existing JSONL file to extract session metadata only.
+   *  Does NOT emit file-activity events — avoids replaying old history. */
+  private extractMetadataFromTail(filePath: string, fileSize: number): void {
+    const sessionId = path.basename(filePath, '.jsonl');
+    // Read last 32KB (enough for ~50 lines)
+    const tailSize = Math.min(fileSize, 32 * 1024);
+    if (tailSize === 0) return;
+
+    try {
+      const fd = fs.openSync(filePath, 'r');
+      const buffer = Buffer.alloc(tailSize);
+      fs.readSync(fd, buffer, 0, tailSize, fileSize - tailSize);
+      fs.closeSync(fd);
+
+      const lines = buffer.toString('utf-8').split('\n').filter(Boolean);
+      // Also read first 8KB for firstPrompt (it's in the first user message)
+      let firstLines: string[] = [];
+      if (fileSize > tailSize) {
+        const headSize = Math.min(fileSize, 8 * 1024);
+        const headFd = fs.openSync(filePath, 'r');
+        const headBuf = Buffer.alloc(headSize);
+        fs.readSync(headFd, headBuf, 0, headSize, 0);
+        fs.closeSync(headFd);
+        firstLines = headBuf.toString('utf-8').split('\n').filter(Boolean);
+      } else {
+        firstLines = lines;
+      }
+
+      const meta = this.ensureMeta(sessionId);
+
+      // Extract firstPrompt from head
+      for (const line of firstLines) {
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'user' && event.message?.role === 'user' && !meta.firstPrompt) {
+            const content = event.message.content;
+            if (typeof content === 'string') {
+              meta.firstPrompt = content.slice(0, 120);
+              meta.dirty = true;
+            }
+          }
+          if (event.permissionMode && !meta.permissionMode) {
+            meta.permissionMode = String(event.permissionMode);
+            meta.dirty = true;
+          }
+        } catch { /* skip malformed */ }
+        if (meta.firstPrompt && meta.permissionMode) break;
+      }
+
+      // Extract model + subagents from tail
+      for (const line of lines) {
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'assistant' && event.message?.model && !meta.model) {
+            meta.model = String(event.message.model);
+            meta.dirty = true;
+          }
+          if (event.agentId && typeof event.agentId === 'string') {
+            if (!meta.subAgents.has(event.agentId)) {
+              meta.subAgents.set(event.agentId, {
+                id: event.agentId,
+                model: event.message?.model ? String(event.message.model) : undefined,
+                lastActivity: Date.now(),
+                toolCount: 0,
+              });
+              meta.dirty = true;
+            }
+          }
+        } catch { /* skip malformed */ }
+      }
+
+      // Check if session is still active (last line timestamp within 5 minutes)
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const event = JSON.parse(lines[i]);
+          if (event.timestamp) {
+            const age = Date.now() - new Date(event.timestamp).getTime();
+            if (age > 5 * 60 * 1000) {
+              // Stale session — don't register
+              this.sessionMeta.delete(sessionId);
+              return;
+            }
+            break;
+          }
+        } catch { /* skip */ }
+      }
+    } catch {
+      // File read error — skip
+    }
+  }
+
+  private encodeProjectPath(projectPath: string): string {
+    // Claude Code encodes project paths by replacing / with -
+    // Some versions also replace _ with -, so try exact match first, then fuzzy
+    const primary = projectPath.replace(/\//g, '-');
+    const projectsDir = path.join(os.homedir(), '.claude', 'projects');
+    if (fs.existsSync(path.join(projectsDir, primary))) return primary;
+
+    // Fallback: _ → - (newer Claude Code versions)
+    const alt = projectPath.replace(/[/_]/g, '-');
+    if (fs.existsSync(path.join(projectsDir, alt))) return alt;
+
+    // Last resort: scan for matching directory
+    try {
+      const dirs = fs.readdirSync(projectsDir);
+      const normalized = projectPath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
+      for (const dir of dirs) {
+        if (dir.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase() === normalized) return dir;
+      }
+    } catch {}
+
+    return primary; // default
+  }
+
+  stop(): void {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    for (const watcher of this.watchers.values()) {
+      watcher.close();
+    }
+    this.watchers.clear();
+    this.filePositions.clear();
+    this.sessionMeta.clear();
+    if (this.dirWatcher) {
+      this.dirWatcher.close();
+      this.dirWatcher = null;
+    }
+  }
+}
