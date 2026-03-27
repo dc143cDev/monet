@@ -1038,13 +1038,14 @@ export default function NeuralMap() {
         if (st._entranceActive) {
           st._entranceProgress = Math.min(1, st._entranceProgress + 0.016); // ~60 frames ≈ 1s
           const t = 1 - Math.pow(1 - st._entranceProgress, 3); // ease-out cubic
-          const posT = 0.05 + 0.95 * t; // 5% → 100% of final position
-          for (const n of st.nodes) {
-            if (n._targetX != null) {
-              n.x = n._targetX * posT;
-              n.y = n._targetY * posT;
-            }
+
+          // Simulation-driven entrance: tick the simulation each frame so physics
+          // rules (hierarchy, containment, repulsion) shape the layout from the start
+          if (st.simulation) {
+            st.simulation.tick();
           }
+
+          // Fade in sprites (positions come from simulation, not linear interpolation)
           const alphaT = Math.min(1, t * 2.5); // fade in during first 40%
           for (const [, sprite] of st.nodeSprites) {
             sprite.container.position.set(sprite.node.x, sprite.node.y);
@@ -1054,7 +1055,6 @@ export default function NeuralMap() {
           st._clustersDirty = true;
           if (st._entranceProgress >= 1) {
             st._entranceActive = false;
-            for (const n of st.nodes) { delete n._targetX; delete n._targetY; }
           }
         }
 
@@ -1320,18 +1320,26 @@ export default function NeuralMap() {
       .velocityDecay(0.4)
       .stop(); // Don't auto-run — we'll tick manually below
 
-    // Run simulation to completion SYNCHRONOUSLY (compute final layout, invisible)
-    for (let i = 0; i < 300; i++) {
+    // Run a short synchronous warm-up to get rough positions for zoom-to-fit
+    for (let i = 0; i < 80; i++) {
       st.simulation.tick();
     }
 
-    // Store final positions for entrance animation
+    // Compute zoom-to-fit from warm-up positions (camera ready before animation)
+    zoomToFit(st);
+
+    // Reset positions near cluster anchors (tight start for physics-driven entrance)
     for (const n of st.nodes) {
-      n._targetX = n.x;
-      n._targetY = n.y;
-      // Start near center (tiny cluster — 5% of final spread)
-      n.x = n._targetX * 0.05;
-      n.y = n._targetY * 0.05;
+      const cluster = clusterTree.nodeMap.get(n.id);
+      if (cluster) {
+        n.x = cluster.anchorX + (Math.random() - 0.5) * 15;
+        n.y = cluster.anchorY + (Math.random() - 0.5) * 15;
+      } else {
+        n.x = (Math.random() - 0.5) * 20;
+        n.y = (Math.random() - 0.5) * 20;
+      }
+      n.vx = 0;
+      n.vy = 0;
     }
 
     // Position sprites at starting positions, invisible
@@ -1340,25 +1348,17 @@ export default function NeuralMap() {
       sprite.container.alpha = 0;
     }
 
-    // Compute zoom-to-fit from FINAL positions (camera ready before animation starts)
-    const savedPos = st.nodes.map(n => ({ x: n.x, y: n.y }));
-    for (const n of st.nodes) { n.x = n._targetX; n.y = n._targetY; }
-    zoomToFit(st);
-    for (let i = 0; i < st.nodes.length; i++) {
-      st.nodes[i].x = savedPos[i].x;
-      st.nodes[i].y = savedPos[i].y;
-    }
-
-    // Start entrance animation (ticker will drive it)
+    // Start entrance animation — simulation runs LIVE with physics rules
     st._entranceProgress = 0;
     st._entranceActive = true;
     st._clustersDirty = true;
     st._linksDirty = true;
 
-    // Restart simulation in a "cooled" state (for drag interactions only)
+    // Restart simulation with full alpha — forces drive the entrance animation
     st.simulation
-      .alpha(0.001)
+      .alpha(1)
       .alphaTarget(0)
+      .alphaDecay(0.015)
       .restart();
   }, [graphInput]);
 
