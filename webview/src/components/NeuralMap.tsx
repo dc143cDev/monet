@@ -4,380 +4,18 @@ import * as d3Force from 'd3-force';
 import { useGraph } from '../stores/useGraph';
 import { postToExtension, openFile } from '../lib/vscode-bridge';
 
-// ── GitHub Linguist standard colors (by file extension) ──
-
-const EXT_COLORS = {
-  '.js': '#f1e05a', '.jsx': '#f1e05a', '.mjs': '#f1e05a', '.cjs': '#f1e05a',
-  '.ts': '#3178c6', '.tsx': '#3178c6',
-  '.py': '#3572A5',
-  '.css': '#663399', '.scss': '#c6538c', '.less': '#1d365d',
-  '.html': '#e34c26', '.htm': '#e34c26',
-  '.vue': '#41b883', '.svelte': '#ff3e00',
-  '.json': '#292929', '.yaml': '#cb171e', '.yml': '#cb171e', '.toml': '#9c4221',
-  '.md': '#083fa1', '.txt': '#6e7681', '.rst': '#141414',
-  '.sh': '#89e051', '.bash': '#89e051', '.zsh': '#89e051',
-  '.go': '#00ADD8',
-  '.rs': '#dea584',
-  '.rb': '#701516',
-  '.java': '#b07219',
-  '.swift': '#F05138',
-  '.kt': '#A97BFF',
-  '.dart': '#00B4AB',
-  '.c': '#555555', '.cpp': '#f34b7d', '.h': '#555555', '.hpp': '#f34b7d',
-  // Extended coverage
-  '.php': '#4F5D95', '.lua': '#000080', '.r': '#198CE7', '.R': '#198CE7',
-  '.scala': '#c22d40', '.zig': '#ec915c', '.nim': '#ffc200',
-  '.ex': '#6e4a7e', '.exs': '#6e4a7e', '.erl': '#B83998',
-  '.cs': '#178600', '.fs': '#b845fc', '.fsx': '#b845fc',
-  '.sql': '#e38c00', '.graphql': '#e10098', '.gql': '#e10098',
-  '.proto': '#5a6f8a',
-  '.tf': '#5C4EE5', '.hcl': '#5C4EE5',
-  '.dockerfile': '#384d54', '.Dockerfile': '#384d54',
-  '.xml': '#0060ac', '.svg': '#ff9900',
-  '.wasm': '#654ff0',
-  '.env': '#ecd53f', '.ini': '#d1dbe0', '.cfg': '#d1dbe0',
-  '.lock': '#6e7681',
-};
-
-const TYPE_COLORS = {
-  javascript: '#f1e05a', typescript: '#3178c6', python: '#3572A5',
-  style: '#663399', markup: '#e34c26', config: '#6e7681',
-  doc: '#083fa1', script: '#89e051', go: '#00ADD8', rust: '#dea584',
-  ruby: '#701516', java: '#b07219', swift: '#F05138', kotlin: '#A97BFF',
-  dart: '#00B4AB', c: '#555555', other: null,
-};
-
-// ── Theme-adaptive color utilities ──
-
-// Read CSS custom property value (reactive to theme changes)
-function getCssVar(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
-
-// Parse hex color to RGB
-function hexToRgb(hex) {
-  const c = hex.startsWith('#') ? hex.slice(1) : hex;
-  const full = c.length === 3 ? c[0]+c[0]+c[1]+c[1]+c[2]+c[2] : c;
-  const v = parseInt(full, 16);
-  return { r: (v >> 16) & 255, g: (v >> 8) & 255, b: v & 255 };
-}
-
-// RGB to HSL
-function rgbToHsl(r, g, b) {
-  r /= 255; g /= 255; b /= 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  if (max === min) return { h: 0, s: 0, l };
-  const d = max - min;
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h;
-  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
-  else if (max === g) h = ((b - r) / d + 2) / 6;
-  else h = ((r - g) / d + 4) / 6;
-  return { h, s, l };
-}
-
-// HSL to hex
-function hslToHex(h, s, l) {
-  const hue2rgb = (p, q, t) => {
-    if (t < 0) t += 1; if (t > 1) t -= 1;
-    if (t < 1/6) return p + (q - p) * 6 * t;
-    if (t < 1/2) return q;
-    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
-    return p;
-  };
-  let r, g, b;
-  if (s === 0) { r = g = b = l; }
-  else {
-    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-    const p = 2 * l - q;
-    r = hue2rgb(p, q, h + 1/3);
-    g = hue2rgb(p, q, h);
-    b = hue2rgb(p, q, h - 1/3);
-  }
-  const toHex = v => Math.round(v * 255).toString(16).padStart(2, '0');
-  return '#' + toHex(r) + toHex(g) + toHex(b);
-}
-
-// Detect if current theme is dark (cached, refreshed on theme change)
-let _isDarkTheme = null;
-let _bgLuminance = 0;
-function isDarkTheme() {
-  if (_isDarkTheme != null) return _isDarkTheme;
-  refreshThemeState();
-  return _isDarkTheme;
-}
-
-function refreshThemeState() {
-  // Check VSCode body class first (most reliable)
-  const bodyClass = document.body.className || '';
-  if (bodyClass.includes('vscode-dark') || bodyClass.includes('vscode-high-contrast')) {
-    _isDarkTheme = true;
-  } else if (bodyClass.includes('vscode-light')) {
-    _isDarkTheme = false;
-  } else {
-    // Fallback: compute from editor background
-    const bg = getCssVar('--vscode-editor-background') || '#1e1e1e';
-    const rgb = hexToRgb(bg);
-    _bgLuminance = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
-    _isDarkTheme = _bgLuminance < 0.5;
-  }
-  const bg = getCssVar('--vscode-editor-background') || (_isDarkTheme ? '#1e1e1e' : '#ffffff');
-  const rgb = hexToRgb(bg);
-  _bgLuminance = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
-}
-
-// Watch for theme changes
-if (typeof MutationObserver !== 'undefined') {
-  const _themeObserver = new MutationObserver(() => {
-    _isDarkTheme = null; // invalidate cache
-  });
-  if (document.body) {
-    _themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-  }
-}
-
-// Ensure node color has enough contrast against the background
-function ensureContrast(hexColor) {
-  const rgb = hexToRgb(hexColor);
-  const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
-  const dark = isDarkTheme();
-
-  if (dark) {
-    // Dark theme: clamp minimum lightness to 45%, boost saturation slightly
-    if (hsl.l < 0.45) {
-      hsl.l = 0.45 + (hsl.l * 0.2); // preserve relative ordering
-      hsl.s = Math.min(1, hsl.s * 1.15);
-    }
-  } else {
-    // Light theme: clamp maximum lightness to 60%
-    if (hsl.l > 0.60) {
-      hsl.l = 0.60 - ((1 - hsl.l) * 0.1);
-      hsl.s = Math.min(1, hsl.s * 1.1);
-    }
-  }
-  return hslToHex(hsl.h, hsl.s, hsl.l);
-}
-
-function getNodeFallbackColor() {
-  return getCssVar('--graph-node-fallback') || (isDarkTheme() ? '#a1a1aa' : '#71717a');
-}
-
-function getNodeColor(node) {
-  const raw = EXT_COLORS[node.ext] || TYPE_COLORS[node.type] || getNodeFallbackColor();
-  return ensureContrast(raw);
-}
-
-const WORKER_COLORS = [
-  '#3b82f6', '#8b5cf6', '#f59e0b', '#ef4444',
-  '#10b981', '#ec4899', '#06b6d4', '#f97316',
-];
-
-const ACTION_COLORS = {
-  read: '#3b82f6',    // blue — information gathering
-  edit: '#f59e0b',    // orange — modification
-  write: '#eab308',   // yellow — creation
-  glob: '#06b6d4',    // cyan — scanning
-  grep: '#06b6d4',    // cyan — searching
-  bash: '#ef4444',    // red — shell execution
-  persisted: '#10b981', // green — saved
-  commit: '#d4af37',   // gold — committed
-  'rival-review': '#8b5cf6', // purple — review
-};
-
-function hexAlpha(intensity) {
-  return Math.round(Math.min(1, Math.max(0, intensity)) * 255)
-    .toString(16).padStart(2, '0');
-}
-
-function cssColorToHex(css) {
-  if (!css || typeof css !== 'string') return 0xa1a1aa;
-  // #hex format
-  if (css.startsWith('#')) {
-    const c = css.slice(1);
-    const parsed = parseInt(c.length === 3
-      ? c[0]+c[0]+c[1]+c[1]+c[2]+c[2]
-      : c, 16);
-    return isNaN(parsed) ? 0xa1a1aa : parsed;
-  }
-  // hsl(h, s%, l%) format — legacy team colors or CSS vars
-  const hslMatch = css.match(/hsl\(\s*([\d.]+)\s*,\s*([\d.]+)%?\s*,\s*([\d.]+)%?\s*\)/);
-  if (hslMatch) {
-    const h = parseFloat(hslMatch[1]), s = parseFloat(hslMatch[2]) / 100, l = parseFloat(hslMatch[3]) / 100;
-    const c = (1 - Math.abs(2 * l - 1)) * s;
-    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-    const m = l - c / 2;
-    let r, g, b;
-    if (h < 60)       { r = c; g = x; b = 0; }
-    else if (h < 120) { r = x; g = c; b = 0; }
-    else if (h < 180) { r = 0; g = c; b = x; }
-    else if (h < 240) { r = 0; g = x; b = c; }
-    else if (h < 300) { r = x; g = 0; b = c; }
-    else              { r = c; g = 0; b = x; }
-    return ((Math.round((r + m) * 255) << 16) | (Math.round((g + m) * 255) << 8) | Math.round((b + m) * 255));
-  }
-  // rgb(r, g, b) format
-  const rgbMatch = css.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/);
-  if (rgbMatch) {
-    return (parseInt(rgbMatch[1]) << 16) | (parseInt(rgbMatch[2]) << 8) | parseInt(rgbMatch[3]);
-  }
-  // Bare hex without # (unlikely but defensive)
-  const bare = parseInt(css, 16);
-  return isNaN(bare) ? 0xa1a1aa : bare;
-}
-
-function getNodeRadius(node, multiplier = 1.0) {
-  return Math.max(4, Math.min(18, Math.sqrt((node.size || 100) / 50) + 3)) * multiplier;
-}
-
-// ── Organic breathing: asymmetric ease with per-node phase offset ──
-// Returns 0-1 with fast rise, slow fall, brief hold at peak
-function organicBreathe(now, period, nodeHash) {
-  const phase = ((now / period) + (nodeHash || 0) * 0.618) % 1.0; // golden ratio offset
-  // Asymmetric: fast rise (0-0.3), hold (0.3-0.4), slow fall (0.4-1.0)
-  if (phase < 0.3) {
-    const t = phase / 0.3;
-    return t * t; // ease-in (accelerate up)
-  } else if (phase < 0.4) {
-    return 1.0; // hold at peak
-  } else {
-    const t = (phase - 0.4) / 0.6;
-    return 1.0 - t * t * t; // ease-out cubic (slow descent)
-  }
-}
-
-// Simple hash from string to 0-1 (for per-node phase offset)
-function simpleHash(str) {
-  let h = 0;
-  for (let i = 0; i < (str?.length || 0); i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0;
-  return ((h & 0x7fffffff) % 1000) / 1000;
-}
-
-// ── Recursive cluster tree for hierarchical physics ──
-
-function buildClusterTree(nodes) {
-  const root = {
-    dir: '_root', label: '(root)', depth: 0,
-    parent: null, children: [], directNodes: [], allNodes: [],
-    anchorX: 0, anchorY: 0, anchorRadius: 0,
-  };
-  const dirMap = new Map();
-  dirMap.set('_root', root);
-
-  function ensureDir(dirPath) {
-    if (dirMap.has(dirPath)) return dirMap.get(dirPath);
-    const parts = dirPath.split('/');
-    const parentPath = parts.length > 1 ? parts.slice(0, -1).join('/') : '_root';
-    const parent = ensureDir(parentPath);
-    const cluster = {
-      dir: dirPath,
-      label: parts[parts.length - 1],
-      depth: parts.length,
-      parent,
-      children: [],
-      directNodes: [],
-      allNodes: [],
-      anchorX: 0, anchorY: 0, anchorRadius: 0,
-    };
-    parent.children.push(cluster);
-    dirMap.set(dirPath, cluster);
-    return cluster;
-  }
-
-  for (const node of nodes) {
-    const dir = node.dir || '_root';
-    const cluster = ensureDir(dir);
-    cluster.directNodes.push(node);
-  }
-
-  function computeAllNodes(cluster) {
-    cluster.allNodes = [...cluster.directNodes];
-    for (const child of cluster.children) {
-      computeAllNodes(child);
-      cluster.allNodes.push(...child.allNodes);
-    }
-  }
-  computeAllNodes(root);
-
-  // Bottom-up collapse: clusters with < 2 total nodes merge into parent
-  function collapseSmall(cluster) {
-    for (const child of [...cluster.children]) collapseSmall(child);
-    if (cluster.parent && cluster.allNodes.length < 2) {
-      cluster.parent.directNodes.push(...cluster.directNodes);
-      for (const child of cluster.children) {
-        child.parent = cluster.parent;
-        cluster.parent.children.push(child);
-      }
-      cluster.parent.children = cluster.parent.children.filter(c => c !== cluster);
-      dirMap.delete(cluster.dir);
-    }
-  }
-  collapseSmall(root);
-  computeAllNodes(root);
-
-  // Tag each node with its deepest cluster
-  const nodeMap = new Map();
-  function tagNodes(cluster) {
-    for (const n of cluster.directNodes) {
-      n._clusterDir = cluster.dir;
-      n._clusterDepth = cluster.depth;
-      nodeMap.set(n.id, cluster);
-    }
-    for (const child of cluster.children) tagNodes(child);
-  }
-  tagNodes(root);
-
-  return { root, nodeMap, dirMap };
-}
-
-function computeRecursiveAnchors(cluster, cx, cy, budget) {
-  cluster.anchorX = cx;
-  cluster.anchorY = cy;
-  cluster.anchorRadius = budget;
-
-  const items = [];
-  if (cluster.directNodes.length > 0) {
-    items.push({ type: 'direct', weight: Math.sqrt(cluster.directNodes.length) });
-  }
-  for (const child of cluster.children) {
-    items.push({ type: 'cluster', cluster: child, weight: Math.sqrt(child.allNodes.length) });
-  }
-
-  if (items.length === 0) return;
-  if (items.length === 1 && items[0].type === 'cluster') {
-    computeRecursiveAnchors(items[0].cluster, cx, cy, budget * 0.85);
-    return;
-  }
-
-  const totalWeight = items.reduce((s, it) => s + it.weight, 0) || 1;
-  const orbitRadius = Math.max(20, budget * 0.45);
-
-  items.forEach((item, i) => {
-    const angle = (2 * Math.PI * i) / items.length - Math.PI / 2;
-    const itemCx = cx + Math.cos(angle) * orbitRadius;
-    const itemCy = cy + Math.sin(angle) * orbitRadius;
-    if (item.type === 'cluster') {
-      const share = item.weight / totalWeight;
-      const childBudget = Math.max(20, budget * 0.5 * share * items.length);
-      computeRecursiveAnchors(item.cluster, itemCx, itemCy, childBudget);
-    }
-  });
-}
-
-function computeClusterGeo(cluster) {
-  const nodes = cluster.allNodes;
-  if (!nodes || nodes.length === 0) return { cx: 0, cy: 0, radius: 10, count: 0 };
-  let sx = 0, sy = 0;
-  for (const n of nodes) { sx += (n.x || 0); sy += (n.y || 0); }
-  const cx = sx / nodes.length;
-  const cy = sy / nodes.length;
-  let maxDist = 0;
-  for (const n of nodes) {
-    const d = Math.sqrt(((n.x || 0) - cx) ** 2 + ((n.y || 0) - cy) ** 2);
-    if (d > maxDist) maxDist = d;
-  }
-  return { cx, cy, radius: maxDist + 20, count: nodes.length };
-}
+import {
+  EXT_COLORS, TYPE_COLORS, WORKER_COLORS, ACTION_COLORS,
+  getCssVar, hexToRgb, rgbToHsl, hslToHex,
+  isDarkTheme, refreshThemeState, ensureContrast,
+  getNodeFallbackColor, getNodeColor, getNodeRadius,
+  hexAlpha, cssColorToHex, organicBreathe, simpleHash,
+  getDominantColor, smoothstep,
+} from './neural-map/colors';
+import {
+  buildClusterTree, computeRecursiveAnchors, computeClusterGeo,
+  createForceHierarchy,
+} from './neural-map/physics';
 
 export default function NeuralMap() {
   const graphData = useGraph(s => s.graphData);
@@ -1334,87 +972,7 @@ export default function NeuralMap() {
       }
     }
 
-    // ── Unified hierarchy force: gravity + sibling repulsion + containment ──
-    function forceHierarchy(alpha) {
-      const geoCache = new Map();
-      function getGeo(cluster) {
-        if (geoCache.has(cluster.dir)) return geoCache.get(cluster.dir);
-        const geo = computeClusterGeo(cluster);
-        geoCache.set(cluster.dir, geo);
-        return geo;
-      }
-
-      // 1. Cluster gravity: pull nodes toward their deepest cluster anchor
-      const kGrav = alpha * 0.25;
-      for (const n of st.nodes) {
-        if (n.x == null) continue;
-        const cluster = clusterTree.nodeMap.get(n.id);
-        if (!cluster) continue;
-        n.vx += (cluster.anchorX - n.x) * kGrav;
-        n.vy += (cluster.anchorY - n.y) * kGrav;
-      }
-
-      // 2. Tree walk: sibling repulsion + containment + parent expansion
-      function processCluster(cluster) {
-        const siblings = cluster.children;
-
-        // Sibling repulsion: same-parent clusters push apart (no overlap)
-        if (siblings.length >= 2) {
-          const kRepel = alpha * 0.4;
-          for (let i = 0; i < siblings.length; i++) {
-            for (let j = i + 1; j < siblings.length; j++) {
-              const ga = getGeo(siblings[i]);
-              const gb = getGeo(siblings[j]);
-              if (ga.count < 2 || gb.count < 2) continue;
-              const dx = gb.cx - ga.cx;
-              const dy = gb.cy - ga.cy;
-              const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-              const minDist = ga.radius + gb.radius + 25;
-              if (dist >= minDist) continue;
-              const force = (minDist - dist) * kRepel / dist;
-              const fx = dx * force;
-              const fy = dy * force;
-              for (const n of siblings[i].allNodes) { n.vx -= fx; n.vy -= fy; }
-              for (const n of siblings[j].allNodes) { n.vx += fx; n.vy += fy; }
-            }
-          }
-        }
-
-        // Containment: children must stay inside parent boundary
-        // If exceeded: 70% pull child inward + 30% push parent outward (expansion)
-        if (cluster.parent && cluster.allNodes.length >= 2) {
-          const parentGeo = getGeo(cluster.parent);
-          const childGeo = getGeo(cluster);
-          const dx = childGeo.cx - parentGeo.cx;
-          const dy = childGeo.cy - parentGeo.cy;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
-          const maxDist = Math.max(0, parentGeo.radius - childGeo.radius - 10);
-
-          if (dist > maxDist) {
-            const overshoot = dist - maxDist;
-            const kContain = alpha * 0.6;
-            const pull = overshoot * kContain / dist;
-            const prefix = cluster.dir + '/';
-
-            for (const n of cluster.allNodes) {
-              n.vx -= dx * pull * 0.7;
-              n.vy -= dy * pull * 0.7;
-            }
-
-            for (const n of cluster.parent.allNodes) {
-              if (n._clusterDir !== cluster.dir && !(n._clusterDir || '').startsWith(prefix)) {
-                n.vx += dx * pull * 0.3;
-                n.vy += dy * pull * 0.3;
-              }
-            }
-          }
-        }
-
-        for (const child of cluster.children) processCluster(child);
-      }
-
-      processCluster(clusterTree.root);
-    }
+    const forceHierarchy = createForceHierarchy(st.nodes, clusterTree);
 
     // Cache import edge count
     st.importEdgeCount = st.links.filter(l => l._type === 'import').length;
@@ -1443,7 +1001,9 @@ export default function NeuralMap() {
     const HUB_THRESHOLD = 4;
 
     st.simulation = d3Force.forceSimulation(st.nodes)
-      .force('charge', d3Force.forceManyBody().strength(-80).distanceMax(300))
+      .force('charge', d3Force.forceManyBody()
+        .strength(st.nodes.length > 2000 ? -40 : -80)
+        .distanceMax(st.nodes.length > 2000 ? 120 : st.nodes.length > 500 ? 200 : 300))
       .force('link', d3Force.forceLink(st.links).id(d => d.id)
         .distance(l => {
           if (l._type === 'directory') return 25;
@@ -1478,7 +1038,8 @@ export default function NeuralMap() {
       .stop(); // Don't auto-run — we'll tick manually below
 
     // Run a short synchronous warm-up to get rough positions for zoom-to-fit
-    for (let i = 0; i < 80; i++) {
+    const warmupTicks = Math.max(40, Math.min(80, 100 - Math.floor(st.nodes.length / 50)));
+    for (let i = 0; i < warmupTicks; i++) {
       st.simulation.tick();
     }
 
@@ -2234,7 +1795,11 @@ function updateFrame(st) {
       }
 
       const targetAlphaGlow = glowIntensity * alphaMultiplier;
-      const targetGlowScale = (sprite.nodeR * 3 + sizeBonus + glowIntensity * 20) / (st.sharedTextures?.texSize || 64);
+      let targetGlowScale = (sprite.nodeR * 3 + sizeBonus + glowIntensity * 20) / (st.sharedTextures?.texSize || 64);
+      // Minimum screen pixel size: glow stays visible even when fully zoomed out
+      const minScreenPx = 10; // minimum glow diameter in screen pixels
+      const minWorldScale = minScreenPx / ((st.sharedTextures?.texSize || 64) * scale);
+      targetGlowScale = Math.max(targetGlowScale, minWorldScale);
       // Smooth lerp for glow alpha and scale (prevents pop-in/pop-out)
       const glowLerp = 0.1;
       sprite.glow.alpha += (targetAlphaGlow - sprite.glow.alpha) * glowLerp;
@@ -2380,12 +1945,17 @@ function updateFrame(st) {
       const r = maxDist + padding;
 
       const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
-      const baseAlpha = isDarkTheme() ? 0.35 : 0.30;
-      // Zoom-proportional: deep clusters become more visible when zoomed in
-      const zoomBoost = Math.max(0, Math.min(0.25, (scale - 0.5) * depth * 0.08));
-      const clusterAlpha = Math.max(0.08, baseAlpha - depth * 0.05 + zoomBoost);
-      const lineWidth = Math.max(0.5, 1.5 - depth * 0.15 + zoomBoost * 2) / scale;
-      const dashLen = (4 + depth) / scale;
+      const baseAlpha = isDarkTheme() ? 0.45 : 0.38;
+      // Cluster LOD: depth-based visibility with zoom scaling
+      // maxVisibleDepth: zoomed out = top only, zoomed in = all depths
+      const maxClearDepth = Math.floor(scale * 2.5);  // scale 0.1→0, 0.5→1, 1.0→2, 2.0→5
+      const depthFade = depth <= maxClearDepth
+        ? 1.0  // within clear range
+        : Math.max(0.08, 1.0 - (depth - maxClearDepth) * 0.3);  // faint, never invisible
+      const zoomBoost = Math.max(0, Math.min(0.3, (scale - 0.3) * depth * 0.06));
+      const clusterAlpha = Math.max(0.06, (baseAlpha - depth * 0.03 + zoomBoost) * depthFade);
+      const lineWidth = Math.max(0.6, 1.8 - depth * 0.1 + zoomBoost * 2) / scale;
+      const dashLen = (4 + depth * 0.5) / scale;
       drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
     }
   }
@@ -2408,16 +1978,36 @@ function updateFrame(st) {
       const labelText = dir === '_root' ? '(root)' : dir.split('/').pop();
       usedLabels.add(dir);
 
-      // Recursive depth: exponential scale decay (continent → region → town → street)
+      // Label scale: proportional to cluster ring radius (not just depth)
       const depth = group.depth != null ? group.depth : (dir === '_root' ? 0 : dir.split('/').length - 1);
-      const depthScale = Math.max(0.35, 2.5 * Math.pow(0.55, depth));
-      const lblScale = (42 / 48) * depthScale;
+      let maxDist2 = 0;
+      for (const n of group.nodes) {
+        if (n.x != null && n.y != null) {
+          const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
+          if (d > maxDist2) maxDist2 = d;
+        }
+      }
+      const ringRadius = maxDist2 + 20;
+      // Scale: base from ring size, clamped, with depth influence
+      // Label scale: clamped to never exceed cluster ring diameter
+      // ringRadius is in world units; label fontSize 48 at scale 1.0 ≈ 48px world
+      // Target: label width ≈ 60-70% of ring diameter
+      const maxLabelWorldWidth = ringRadius * 1.2; // label shouldn't exceed ring diameter
+      const charCount = Math.max(1, (labelText || '').length);
+      const charWidth = 24; // approx world-px per char at scale 1.0 (fontSize 48, scale 42/48)
+      const naturalWidth = charCount * charWidth;
+      const lblScale = Math.min((42 / 48) * Math.max(0.4, Math.min(6.0, ringRadius * 0.05)), maxLabelWorldWidth / naturalWidth);
 
-      // Alpha: exponential decay with depth + zoom-proportional boost for deep clusters
-      const depthDecay = Math.max(0.25, 1.4 * Math.pow(0.7, depth));
-      const zoomLblBoost = depth > 0 ? Math.max(0, Math.min(0.6, (scale - 0.6) * depth * 0.12)) : 0;
-      const depthAlpha = baseLblAlpha * Math.min(1.0, depthDecay + zoomLblBoost);
-      const labelAlpha = Math.max(0, Math.min(depthAlpha, depthAlpha * (1 - Math.max(0, (0.5 - scale)) / 0.5)));
+      // Screen-space sweet spot with sharp cutoffs:
+      // Too small → completely invisible (no hint until cluster is big enough)
+      // Just right → fully visible
+      // Too big → completely gone (parent out of the way)
+      const screenRadius = ringRadius * scale;
+      const fadeIn = smoothstep(50, 80, screenRadius);
+      const fadeOut = 1 - smoothstep(250, 350, screenRadius);
+      const combined = fadeIn * fadeOut;
+      // Cubic sharpening: near-binary — fully opaque in sweet spot, fully gone outside
+      const labelAlpha = combined * combined * combined;
 
       // Color: top-level = theme color, deeper = dominant file color
       const isTopLevel = depth === 0 || dir === '_root';
@@ -2449,15 +2039,18 @@ function updateFrame(st) {
       lbl.position.set(cx, cy + yOffset);
       lbl._baseAlpha = labelAlpha;
       if (!st._hoveredRef?.current) {
-        // Smooth lerp toward target alpha (prevents jarring pop on zoom)
         const diff = labelAlpha - lbl.alpha;
         if (Math.abs(diff) > 0.005) {
-          lbl.alpha += diff * 0.12;
+          // Asymmetric lerp: fast fade-out (0.25), smooth fade-in (0.12)
+          const speed = diff < 0 ? 0.25 : 0.12;
+          lbl.alpha += diff * speed;
         } else {
           lbl.alpha = labelAlpha;
         }
       }
-      lbl.visible = lbl.alpha > 0.01 || (st._hoveredRef?.current != null);
+      // Hard cut: if target is 0, snap to invisible quickly
+      if (labelAlpha < 0.01 && lbl.alpha < 0.03) lbl.alpha = 0;
+      lbl.visible = lbl.alpha > 0.005 || (st._hoveredRef?.current != null);
     }
 
     // Remove stale labels
