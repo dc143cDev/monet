@@ -70,7 +70,7 @@ export interface FileActivity {
   taskId: string;              // same as sessionId (each session = one worker for animations)
   taskName: string;            // display name: "Claude (abc12345)" or first prompt snippet
   toolName: string;            // Read, Edit, Write, Bash, Glob, Grep
-  action: 'read' | 'edit' | 'write' | 'bash' | 'glob' | 'grep' | 'git' | 'persisted' | 'commit';
+  action: 'read' | 'edit' | 'write' | 'bash' | 'glob' | 'grep' | 'git' | 'persisted' | 'commit' | 'delete';
   files: string[];             // project-relative paths
   toolInput?: string;          // summarized input (command, pattern, etc.)
   timestamp: number;

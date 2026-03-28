@@ -452,7 +452,21 @@ function setupFileWatchers(context: vscode.ExtensionContext) {
   };
 
   const onFileDelete = (uri: vscode.Uri) => {
-    // Activity only — no graph rebuild
+    const relativePath = path.relative(workspacePath, uri.fsPath);
+    if (relativePath.startsWith('node_modules') || relativePath.startsWith('.git/')) return;
+
+    postToWebView({
+      type: 'file-activity',
+      data: {
+        sessionId: 'filesystem',
+        taskId: 'filesystem',
+        taskName: 'File System',
+        toolName: 'fs-watcher',
+        action: 'delete',
+        files: [relativePath],
+        timestamp: Date.now(),
+      }
+    });
   };
 
   fileWatchers.push(

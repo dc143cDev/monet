@@ -577,39 +577,52 @@ export default function NeuralMap() {
           const ext = name.includes('.') ? '.' + name.split('.').pop().toLowerCase() : '';
           const newNode = { id: f, name, dir, ext, size: 100, type: 'other', x: 0, y: 0, vx: 0, vy: 0 };
 
-          // Position near sibling nodes in the same directory
-          let anchorX = 0, anchorY = 0, found = false;
+          // Position near sibling centroid in the same directory
+          const siblings = [];
           for (const [nid, sp] of st.nodeSprites) {
-            if (sp.node.dir === dir) {
-              anchorX = sp.node.x || 0;
-              anchorY = sp.node.y || 0;
-              found = true;
-              break;
-            }
+            if (sp.node.dir === dir) siblings.push(sp.node);
           }
-          newNode.x = anchorX + (Math.random() - 0.5) * 30;
-          newNode.y = anchorY + (Math.random() - 0.5) * 30;
+          if (siblings.length > 0) {
+            let sx = 0, sy = 0;
+            for (const s of siblings) { sx += (s.x || 0); sy += (s.y || 0); }
+            newNode.x = sx / siblings.length + (Math.random() - 0.5) * 20;
+            newNode.y = sy / siblings.length + (Math.random() - 0.5) * 20;
+          }
 
           // Add to simulation
           st.nodes.push(newNode);
           if (st.nodeLayer) addNodeSprite(st, newNode, st.nodeLayer);
 
-          // Add directory link to nearest sibling
-          if (found) {
-            for (const [nid, sp] of st.nodeSprites) {
-              if (sp.node.dir === dir && nid !== f) {
-                st.links.push({ source: nid, target: newNode, _type: 'directory' });
-                break;
-              }
-            }
+          // Start invisible, fade in
+          const newSprite = st.nodeSprites.get(f);
+          if (newSprite) {
+            newSprite.container.alpha = 0;
+            newSprite._fadeIn = Date.now();
           }
 
-          // Restart simulation briefly so the node settles
+          // Add directory link to nearest sibling
+          if (siblings.length > 0) {
+            st.links.push({ source: siblings[0].id, target: newNode, _type: 'directory' });
+          }
+
+          // Pin existing nodes so only the new node moves, then unpin after settling
+          const pinned = [];
+          for (const n of st.nodes) {
+            if (n !== newNode && n.fx == null) {
+              n.fx = n.x;
+              n.fy = n.y;
+              pinned.push(n);
+            }
+          }
           if (st.simulation) {
             st.simulation.nodes(st.nodes);
             st.simulation.force('link')?.links(st.links);
-            st.simulation.alpha(0.3).restart();
+            st.simulation.alpha(0.15).restart();
           }
+          // Unpin after short settle (30 frames ~ 500ms)
+          setTimeout(() => {
+            for (const n of pinned) { n.fx = null; n.fy = null; }
+          }, 500);
 
           // Entrance ripple for new node — use session color
           ripples.current.push({ nodeId: f, color, startTime: Date.now(), maxRadius: 35 });
@@ -628,6 +641,19 @@ export default function NeuralMap() {
           st._clustersDirty = true;
           st._linksDirty = true;
         }
+      }
+
+      // Handle file deletion — trigger fade-out animation on matching nodes
+      if (activity.action === 'delete' && rawFiles.length > 0) {
+        for (const f of rawFiles) {
+          const sprite = st.nodeSprites?.get(f);
+          if (sprite && !sprite._fadeOut) {
+            sprite._fadeOut = Date.now();
+            // Red ripple for deletion
+            ripples.current.push({ nodeId: f, color: '#ef4444', startTime: Date.now(), maxRadius: 25 });
+          }
+        }
+        continue; // Don't process delete as a normal activity
       }
 
       // Fallback 4: empty files or no resolution → workerLastFile
@@ -1150,6 +1176,53 @@ export default function NeuralMap() {
           // Node positions: every frame (Sprite property, cheap)
           for (const [, sprite] of st.nodeSprites) {
             sprite.container.position.set(sprite.node.x, sprite.node.y);
+            // Smooth fade-in for newly inserted nodes
+            if (sprite._fadeIn) {
+              const fadeAge = (Date.now() - sprite._fadeIn) / 600; // 600ms fade
+              if (fadeAge >= 1) {
+                sprite.container.alpha = 1;
+                delete sprite._fadeIn;
+              } else {
+                sprite.container.alpha = fadeAge * fadeAge; // ease-in quadratic
+              }
+            }
+            // Smooth fade-out for deleted nodes
+            if (sprite._fadeOut) {
+              const fadeAge = (Date.now() - sprite._fadeOut) / 400; // 400ms fade
+              if (fadeAge >= 1) {
+                sprite.container.visible = false;
+                st._pendingRemovals = st._pendingRemovals || [];
+                st._pendingRemovals.push(sprite.node.id);
+                delete sprite._fadeOut;
+              } else {
+                sprite.container.alpha = 1 - fadeAge;
+                sprite.container.scale.set(1 - fadeAge * 0.3); // shrink
+              }
+            }
+          }
+          // Process pending removals
+          if (st._pendingRemovals?.length > 0) {
+            for (const id of st._pendingRemovals) {
+              const sp = st.nodeSprites.get(id);
+              if (sp) {
+                st.nodeLayer?.removeChild(sp.container);
+                sp.container.destroy({ children: true });
+                st.nodeSprites.delete(id);
+              }
+              st.nodes = st.nodes.filter(n => n.id !== id);
+              st.links = st.links.filter(l => {
+                const sid = typeof l.source === 'object' ? l.source.id : l.source;
+                const tid = typeof l.target === 'object' ? l.target.id : l.target;
+                return sid !== id && tid !== id;
+              });
+            }
+            if (st.simulation) {
+              st.simulation.nodes(st.nodes);
+              st.simulation.force('link')?.links(st.links);
+            }
+            st._pendingRemovals = [];
+            st._linksDirty = true;
+            st._clustersDirty = true;
           }
           // Links + cluster boundaries: throttled unless dragging (drag needs instant feedback)
           const isDragging = !!st._draggingNode;
