@@ -1034,18 +1034,15 @@ export default function NeuralMap() {
         if (msg.type === 'positions' && msg.buffer) {
           const positions = new Float64Array(msg.buffer);
           const draggingId = st._draggingNode?.id;
+          // Update node data only — sprite positions updated in ticker's updateFrame
           for (let i = 0; i < st.nodes.length && i * 2 + 1 < positions.length; i++) {
-            // Skip dragged node — main thread controls its position directly
             if (st.nodes[i].id === draggingId) continue;
             st.nodes[i].x = positions[i * 2];
             st.nodes[i].y = positions[i * 2 + 1];
           }
-          for (const [, sprite] of st.nodeSprites) {
-            if (sprite.node.id === draggingId) continue;
-            sprite.container.position.set(sprite.node.x, sprite.node.y);
-          }
           st._linksDirty = true;
           st._clustersDirty = true;
+          st._positionsDirty = true;
         } else if (msg.type === 'ready') {
           console.log(`[Monet] Worker ready — ${msg.nodeCount} nodes simulated off main thread`);
           zoomToFit(st);
@@ -1687,11 +1684,13 @@ function updateFrame(st) {
   for (const [id, sprite] of st.nodeSprites) {
     const node = sprite.node;
     if (node.x == null || node.y == null) continue;
-    sprite.container.position.set(node.x, node.y);
 
     // Determine if this node is "hot" (needs per-frame visual updates)
     const activity = activeMap?.get(node.id);
     const isHot = !!activity || sprite.glow.alpha > 0.01 || sprite._fadeIn || sprite._fadeOut || node.id === hId;
+
+    // Always update position (cheap: one property set per node)
+    sprite.container.position.set(node.x, node.y);
 
     // Viewport culling: off-screen cold nodes skip all visual processing
     if (!isHot) {
@@ -1703,7 +1702,9 @@ function updateFrame(st) {
     if (!isHot && !_coldThrottle) continue;
 
     let glowIntensity = 0;
-    let glowColor = getNodeColor(node);
+    // Cache node color on sprite to avoid recomputing every frame
+    if (!sprite._cachedColor) sprite._cachedColor = getNodeColor(node);
+    let glowColor = sprite._cachedColor;
     let isCommitted = false;
     let rivalSeverity = null;
 
@@ -1874,8 +1875,11 @@ function updateFrame(st) {
         sprite.glow.alpha = 0;
       }
     }
-    // Circle always shows file extension color
-    sprite.circle.tint = cssColorToHex(getNodeColor(node));
+    // Circle tint: set once (cached), no per-frame recompute
+    if (!sprite._tintSet) {
+      sprite.circle.tint = cssColorToHex(sprite._cachedColor || getNodeColor(node));
+      sprite._tintSet = true;
+    }
 
     // ── Session/team ownership ring — colored circle around files being worked on ──
     {
