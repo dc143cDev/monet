@@ -1029,7 +1029,7 @@ export default function NeuralMap() {
           const nodeR = getNodeRadius(n);
           return Math.max(nodeR + 12, textW / 2 + 8);
         })
-        .strength(1.0).iterations(3))
+        .strength(1.0).iterations(st.nodes.length > 2000 ? 1 : st.nodes.length > 500 ? 2 : 3))
       .force('hierarchy', forceHierarchy)
       .force('radial', d3Force.forceRadial(graphRadius, 0, 0).strength(0.05))
       .force('center', d3Force.forceCenter(0, 0).strength(0.02))
@@ -1491,13 +1491,10 @@ function updateHoverState(st) {
       const isSessionNode = sessionNodeIds.has(id);
       const targetAlpha = isSessionNode ? 1.0 : 0.008;
       const diff = targetAlpha - sprite.container.alpha;
-      if (Math.abs(diff) > 0.005) {
-        const speed = diff > 0 ? 0.15 : 0.05;
-        sprite.container.alpha += diff * speed;
-        needsMore = true;
-      } else {
-        sprite.container.alpha = targetAlpha;
-      }
+      if (Math.abs(diff) <= 0.005) continue; // already at target — skip
+      const speed = diff > 0 ? 0.15 : 0.05;
+      sprite.container.alpha += diff * speed;
+      needsMore = true;
       // Boost glow on session nodes during hover
       if (isSessionNode && sprite.glow) {
         sprite.glow.visible = true;
@@ -1531,13 +1528,10 @@ function updateHoverState(st) {
         targetAlpha = 0.008;
       }
       const diff = targetAlpha - sprite.container.alpha;
-      if (Math.abs(diff) > 0.005) {
-        const speed = diff > 0 ? 0.15 : 0.05;
-        sprite.container.alpha += diff * speed;
-        needsMore = true;
-      } else {
-        sprite.container.alpha = targetAlpha;
-      }
+      if (Math.abs(diff) <= 0.005) continue; // already at target — skip
+      const speed = diff > 0 ? 0.15 : 0.05;
+      sprite.container.alpha += diff * speed;
+      needsMore = true;
     }
 
     // Restore edge alpha when no focus and no hover
@@ -1639,14 +1633,36 @@ function updateFrame(st) {
     }
   }
 
-  // ── Update node positions from simulation ──
+  // ── Update node positions + visuals (Hot/Cold split for performance) ──
+  // Hot nodes: active/glowing — full per-frame processing (~1-5% of nodes)
+  // Cold nodes: position only, visuals throttled (every 6 frames)
+  const _coldThrottle = (st._frameCount = (st._frameCount || 0) + 1) % 6 === 0;
+
+  // Viewport bounds in world coordinates (for culling off-screen cold nodes)
+  const vpPad = 100; // padding in world units
+  const vpLeft = -st.world.position.x / scale - vpPad;
+  const vpTop = -st.world.position.y / scale - vpPad;
+  const vpRight = vpLeft + st.width / scale + vpPad * 2;
+  const vpBottom = vpTop + st.height / scale + vpPad * 2;
+
   for (const [id, sprite] of st.nodeSprites) {
     const node = sprite.node;
     if (node.x == null || node.y == null) continue;
     sprite.container.position.set(node.x, node.y);
 
-    // Activity state
+    // Determine if this node is "hot" (needs per-frame visual updates)
     const activity = activeMap?.get(node.id);
+    const isHot = !!activity || sprite.glow.alpha > 0.01 || sprite._fadeIn || sprite._fadeOut || node.id === hId;
+
+    // Viewport culling: off-screen cold nodes skip all visual processing
+    if (!isHot) {
+      const inViewport = node.x >= vpLeft && node.x <= vpRight && node.y >= vpTop && node.y <= vpBottom;
+      if (!inViewport) continue;
+    }
+
+    // Cold path: skip expensive visual processing
+    if (!isHot && !_coldThrottle) continue;
+
     let glowIntensity = 0;
     let glowColor = getNodeColor(node);
     let isCommitted = false;
@@ -1945,17 +1961,16 @@ function updateFrame(st) {
       const r = maxDist + padding;
 
       const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
-      const baseAlpha = isDarkTheme() ? 0.45 : 0.38;
-      // Cluster LOD: depth-based visibility with zoom scaling
-      // maxVisibleDepth: zoomed out = top only, zoomed in = all depths
-      const maxClearDepth = Math.floor(scale * 2.5);  // scale 0.1→0, 0.5→1, 1.0→2, 2.0→5
-      const depthFade = depth <= maxClearDepth
-        ? 1.0  // within clear range
-        : Math.max(0.08, 1.0 - (depth - maxClearDepth) * 0.3);  // faint, never invisible
-      const zoomBoost = Math.max(0, Math.min(0.3, (scale - 0.3) * depth * 0.06));
-      const clusterAlpha = Math.max(0.06, (baseAlpha - depth * 0.03 + zoomBoost) * depthFade);
-      const lineWidth = Math.max(0.6, 1.8 - depth * 0.1 + zoomBoost * 2) / scale;
-      const dashLen = (4 + depth * 0.5) / scale;
+      // Same screen-space sweet spot as labels: visible when cluster is the right size
+      const screenRadius = r * scale;
+      const fadeIn = smoothstep(15, 40, screenRadius);          // circles appear earlier than labels
+      const fadeOut = 1 - smoothstep(400, 600, screenRadius);   // fade a bit later than labels
+      const ringVis = fadeIn * fadeOut;
+      const baseAlpha = isDarkTheme() ? 0.50 : 0.42;
+      const clusterAlpha = baseAlpha * ringVis * ringVis;       // squared for clean separation
+      if (clusterAlpha < 0.005) continue;                       // skip drawing invisible circles
+      const lineWidth = Math.max(0.5, 1.5 * ringVis) / scale;
+      const dashLen = (4 + (depth || 0) * 0.5) / scale;
       drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
     }
   }
