@@ -148,7 +148,28 @@ export default function NeuralMap() {
   useEffect(() => {
     if (!replayState?.active) return;
     const st = stateRef.current;
-    const { events, startedAt, sessionId } = replayState;
+    const { startedAt, sessionId } = replayState;
+    let { events } = replayState;
+
+    // Fallback: if JSONL events have no resolvable files, use live fileActivity
+    const hasResolvableFiles = events.some(ev => ev.files.some(f => resolveFile(f) !== null));
+    if (!hasResolvableFiles) {
+      const liveActs = fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0);
+      if (liveActs.length > 0) {
+        const TOTAL_MS = 10000;
+        const gap = Math.max(200, TOTAL_MS / liveActs.length);
+        events = liveActs.map((a, i) => ({
+          index: i,
+          action: a.action,
+          toolName: a.toolName,
+          files: a.files,
+          timestamp: a.timestamp,
+          playbackTime: Math.min(TOTAL_MS, i * gap),
+        }));
+        console.log(`[Monet] Replay: using ${events.length} live activities as fallback`);
+      }
+    }
+
     if (!events || events.length === 0) return;
     let raf: number;
     let lastIdx = -1;
@@ -156,12 +177,25 @@ export default function NeuralMap() {
     const wcm = workerColorMap.current;
     const color = wcm.get(sessionId) || '#60a5fa';
 
-    // Clear all existing animations for a clean timelapse
+    // Clear all existing animations — immediate visual reset
     activeNodes.current.clear();
     ripples.current.length = 0;
     travelingParticles.current.length = 0;
-    workerTrails.current.delete(sessionId);
-    workerLastFile.current.delete(sessionId);
+    workerTrails.current.clear();
+    workerLastFile.current.clear();
+    // Force all sprite glows off immediately (don't wait for fade)
+    if (st.nodeSprites) {
+      for (const [, sprite] of st.nodeSprites) {
+        sprite.glow.visible = false;
+        sprite.glow.alpha = 0;
+        sprite.teamRing.visible = false;
+        sprite.teamRing.alpha = 0;
+        sprite.rivalRing.visible = false;
+        sprite.commitRing.visible = false;
+      }
+    }
+    // Clear trail graphics
+    if (st.trailGfx) st.trailGfx.clear();
 
     // Build a resolve function: map file paths to existing nodeSprite keys
     function resolveFile(f: string): string | null {
@@ -177,7 +211,13 @@ export default function NeuralMap() {
       return null;
     }
 
-    console.log(`[Monet] Replay started: ${events.length} events, session=${sessionId}`);
+    // Debug: log events and resolution
+    const spriteKeys = st.nodeSprites ? Array.from(st.nodeSprites.keys()).slice(0, 5) : [];
+    console.log(`[Monet] Replay started: ${events.length} events, session=${sessionId}, spriteKeys sample:`, spriteKeys);
+    for (const ev of events.slice(0, 5)) {
+      const resolved = ev.files.map(f => ({ raw: f, resolved: resolveFile(f) }));
+      console.log(`[Monet] Replay event: ${ev.toolName} ${ev.action} files=`, resolved);
+    }
 
     function tick() {
       const elapsed = Date.now() - startedAt;
@@ -189,11 +229,25 @@ export default function NeuralMap() {
         if (events[i].playbackTime <= elapsed) {
           const ev = events[i];
           lastIdx = i;
-          // Resolve file paths to graph node IDs
+          // Resolve file paths to graph node IDs (same fallback chain as live)
           const resolvedFiles: string[] = [];
           for (const f of ev.files) {
             const nodeId = resolveFile(f);
             if (nodeId) resolvedFiles.push(nodeId);
+          }
+          // Fallback 1: previous event's file
+          if (resolvedFiles.length === 0) {
+            const prev = workerLastFile.current.get(sessionId);
+            if (prev && st.nodeSprites?.has(prev)) resolvedFiles.push(prev);
+          }
+          // Fallback 2: pick a root-level node (same as live activity fallback)
+          if (resolvedFiles.length === 0 && st.nodeSprites && st.nodeSprites.size > 0) {
+            let rootNode: string | null = null;
+            for (const [nid, sp] of st.nodeSprites) {
+              if (!sp.node.dir || !sp.node.dir.includes('/')) { rootNode = nid; break; }
+            }
+            if (!rootNode) rootNode = st.nodeSprites.keys().next().value;
+            if (rootNode) resolvedFiles.push(rootNode);
           }
           // Trigger visual effects
           for (const nodeId of resolvedFiles) {
@@ -242,6 +296,9 @@ export default function NeuralMap() {
   //   3. Parent directory fallback — nearest existing nodes (Write new file)
   //   4. workerLastFile fallback (Bash, thinking, empty files)
   useEffect(() => {
+    // Skip live activity processing during replay — replay engine handles animations
+    if (replayState?.active) return;
+
     const MUTATION_ACTIONS = new Set(['edit', 'write']);
     const st = stateRef.current;
 
@@ -554,7 +611,7 @@ export default function NeuralMap() {
         }
       }
     }
-  }, [fileActivity]);
+  }, [fileActivity, replayState?.active]);
 
   // ── Graph data is sent from Extension via postMessage (no API call needed) ──
 
@@ -713,6 +770,10 @@ export default function NeuralMap() {
           world.scale.set(targetScale);
           isZoomAnimating = false;
           updateLOD(st);
+          // Zoom ended — now redraw clusters/links once with final scale
+          st._clustersDirty = true;
+          st._linksDirty = true;
+          st._labelsOnly = false;
           return;
         }
         // Lerp toward target (smooth easing)
@@ -724,7 +785,8 @@ export default function NeuralMap() {
         world.position.x += (st._zoomCursorX || 0) - newScreenPos.x;
         world.position.y += (st._zoomCursorY || 0) - newScreenPos.y;
         updateLOD(st);
-        st._clustersDirty = true; // redraw clusters with zoom-proportional alpha
+        // Labels only — no cluster/link Graphics redraw during zoom (positions unchanged)
+        st._labelsOnly = true;
         requestAnimationFrame(animateZoom);
       }
 
@@ -774,6 +836,7 @@ export default function NeuralMap() {
         } else {
           // Start pan
           isPanning = true;
+          st._panActive = true;
           panStart = { x: e.clientX, y: e.clientY };
           worldStart = { x: world.position.x, y: world.position.y };
         }
@@ -859,7 +922,13 @@ export default function NeuralMap() {
           st._draggingNode = null;
           st._dragStarted = false;
         }
-        isPanning = false;
+        if (isPanning) {
+          isPanning = false;
+          st._panActive = false;
+          // Redraw clusters/links once after pan ends (viewport changed)
+          st._clustersDirty = true;
+          st._linksDirty = true;
+        }
       };
 
       app.canvas.addEventListener('pointerup', handlePointerUp);
@@ -951,7 +1020,7 @@ export default function NeuralMap() {
           }
         }
 
-        const simActive = st._simWorker ? st._linksDirty : (st.simulation && st.simulation.alpha() > 0.001);
+        const simActive = st._simWorker ? (st._linksDirty || !!st._draggingNode) : (st.simulation && st.simulation.alpha() > 0.001);
         const hasTrails = workerTrails.current.size > 0;
         const hasEffects = activeNodes.current.size > 0 || ripples.current.length > 0 || travelingParticles.current.length > 0 || hasTrails;
 
@@ -1029,7 +1098,18 @@ export default function NeuralMap() {
         if (hoverAnimating) {
           updateHoverState(st);
         }
-        if (simActive || hasEffects || hoverAnimating || st._entranceActive || st._clustersDirty || st._linksDirty) {
+
+        // During zoom/pan: run updateFrame but throttle expensive parts
+        if (st._labelsOnly || st._panActive) {
+          // Throttled: full updateFrame every 4th frame for cluster/link visual continuity
+          st._zoomFrameCount = (st._zoomFrameCount || 0) + 1;
+          if (st._zoomFrameCount % 4 === 0) {
+            st._clustersDirty = true;
+            updateFrame(st);
+          } else {
+            updateLabelsOnly(st);
+          }
+        } else if (simActive || hasEffects || hoverAnimating || st._entranceActive || st._clustersDirty || st._linksDirty) {
           updateFrame(st);
         }
       });
@@ -1165,9 +1245,10 @@ export default function NeuralMap() {
             st.nodes[i].x = positions[i * 2];
             st.nodes[i].y = positions[i * 2 + 1];
           }
-          st._linksDirty = true;
-          st._clustersDirty = true;
-          st._positionsDirty = true;
+          // Throttle expensive redraws: links every 3rd message, clusters every 6th
+          st._posMsgCount = (st._posMsgCount || 0) + 1;
+          if (st._posMsgCount % 3 === 0) st._linksDirty = true;
+          if (st._posMsgCount % 6 === 0) st._clustersDirty = true;
         } else if (msg.type === 'ready') {
           console.log(`[Monet] Worker ready — ${msg.nodeCount} nodes simulated off main thread`);
           zoomToFit(st);
@@ -1606,6 +1687,48 @@ function updateLOD(st) {
 
 // ── Update hover dimming state (smooth lerp) ──
 let hoverAnimating = false;
+// ── Lightweight label-only update during zoom (no Graphics redraw, no node iteration) ──
+function updateLabelsOnly(st) {
+  if (!st.clusterLabelContainer || !st.clusterLabels || !st.world) return;
+  const scale = st.world.scale.x;
+  const dirGroupMap = st._dirGroupsRef?.current || {};
+  const baseLblAlpha = isDarkTheme() ? 0.50 : 0.40;
+
+  for (const [dir, lbl] of st.clusterLabels) {
+    const group = dirGroupMap[dir];
+    if (!group || group.nodes.length < 2) continue;
+    // Recompute screen-space alpha (the only zoom-dependent value)
+    let maxDist = 0, cx = 0, cy = 0, count = 0;
+    for (const n of group.nodes) {
+      if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
+    }
+    if (count === 0) continue;
+    cx /= count; cy /= count;
+    for (const n of group.nodes) {
+      if (n.x != null && n.y != null) {
+        const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
+        if (d > maxDist) maxDist = d;
+      }
+    }
+    const ringRadius = maxDist + 20;
+    const screenRadius = ringRadius * scale;
+    const fadeIn = smoothstep(50, 80, screenRadius);
+    const fadeOut = 1 - smoothstep(250, 350, screenRadius);
+    const combined = fadeIn * fadeOut;
+    const targetAlpha = combined * combined * combined;
+
+    // Fast lerp toward target
+    const diff = targetAlpha - lbl.alpha;
+    if (Math.abs(diff) > 0.01) {
+      lbl.alpha += diff * (diff < 0 ? 0.3 : 0.15);
+    } else {
+      lbl.alpha = targetAlpha;
+    }
+    if (targetAlpha < 0.01 && lbl.alpha < 0.03) lbl.alpha = 0;
+    lbl.visible = lbl.alpha > 0.005;
+  }
+}
+
 function updateHoverState(st) {
   const hId = st._hoveredRef?.current;
   const neighbors = hId && st.adjacency?.[hId] ? st.adjacency[hId] : null;
@@ -1652,6 +1775,17 @@ function updateHoverState(st) {
         const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
         if (isFocusedId(wSid)) {
           for (const entry of trail) sessionNodeIds.add(entry.nodeId || entry);
+        }
+      }
+    }
+    // Also include all files from fileActivity history (catches decayed glob/grep nodes)
+    const storeFileActivity = hoverStore.fileActivity || [];
+    for (let i = storeFileActivity.length - 1; i >= 0; i--) {
+      const a = storeFileActivity[i];
+      const aSid = a.sessionId || (a.taskId?.includes(':') ? a.taskId.split(':')[0] : a.taskId);
+      if (isFocusedId(aSid) || isFocusedId(a.taskId)) {
+        for (const f of a.files) {
+          if (f && st.nodeSprites.has(f)) sessionNodeIds.add(f);
         }
       }
     }
@@ -2183,6 +2317,18 @@ function updateFrame(st) {
           const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
           if (focusedSessionSet.has(wSid)) {
             const sprite = st.nodeSprites.get(nodeId);
+            if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
+          }
+        }
+      }
+      // From fileActivity history (catches glob/grep directories)
+      const fAct = storeState.fileActivity || [];
+      for (let i = fAct.length - 1; i >= 0; i--) {
+        const a = fAct[i];
+        const aSid = a.sessionId || (a.taskId?.includes(':') ? a.taskId.split(':')[0] : a.taskId);
+        if (focusedSessionSet.has(aSid)) {
+          for (const f of a.files) {
+            const sprite = st.nodeSprites.get(f);
             if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
           }
         }

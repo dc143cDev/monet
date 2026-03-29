@@ -593,23 +593,10 @@ export class JsonlWatcher {
     // Find JSONL file — try multiple encoded paths
     const encoded = this.encodeProjectPath(this.projectPath);
     const sessionFile = `${sessionId}.jsonl`;
-    const candidates = [
-      path.join(CLAUDE_DIR, encoded, sessionFile),
-    ];
-    // Also scan all project dirs for the session file (handles encoding mismatches)
-    try {
-      for (const dir of fs.readdirSync(CLAUDE_DIR)) {
-        const p = path.join(CLAUDE_DIR, dir, sessionFile);
-        if (!candidates.includes(p)) candidates.push(p);
-      }
-    } catch {}
-
-    let jsonlPath: string | null = null;
-    for (const c of candidates) {
-      if (fs.existsSync(c)) { jsonlPath = c; break; }
-    }
-    console.log(`[Monet] Replay lookup: projectPath=${this.projectPath}, encoded=${encoded}, found=${jsonlPath}`);
-    if (!jsonlPath) return null;
+    const projectDir = path.join(CLAUDE_DIR, encoded);
+    const jsonlPath = path.join(projectDir, sessionFile);
+    console.log(`[Monet] Replay lookup: projectPath=${this.projectPath}, encoded=${encoded}, file=${jsonlPath}, exists=${fs.existsSync(jsonlPath)}`);
+    if (!fs.existsSync(jsonlPath)) return null;
 
     try {
       const content = fs.readFileSync(jsonlPath, 'utf-8');
@@ -625,17 +612,47 @@ export class JsonlWatcher {
             if (block.type !== 'tool_use') continue;
             const toolName = block.name;
             const input = block.input || {};
-            const action = TOOL_MAP[toolName];
-            if (!action) continue;
+            const action = TOOL_MAP[toolName] || 'read'; // default to 'read' for unknown tools
             const files: string[] = [];
-            const rawPath = input.file_path ? String(input.file_path) : input.path ? String(input.path) : '';
-            if (rawPath) {
-              // Convert absolute paths to project-relative
-              const projPrefix = this.projectPath ? this.projectPath.replace(/\/+$/, '') + '/' : '';
-              const rel = projPrefix && rawPath.startsWith(projPrefix)
-                ? rawPath.slice(projPrefix.length)
-                : rawPath.replace(/^\/+/, '');
-              if (rel) files.push(rel);
+            // Extract file paths from various input fields
+            const projPrefix = this.projectPath ? this.projectPath.replace(/\/+$/, '') + '/' : '';
+            for (const key of ['file_path', 'path', 'pattern']) {
+              const val = input[key];
+              if (typeof val === 'string' && val.length > 0 && val !== '.' && val !== './') {
+                let rel = val;
+                if (projPrefix && val.startsWith(projPrefix)) rel = val.slice(projPrefix.length);
+                else if (val.startsWith('/')) rel = val.replace(/^\/+/, '');
+                // Skip glob patterns, keep only actual paths
+                if (!rel.includes('*') && !rel.includes('{') && rel.length > 0) {
+                  files.push(rel);
+                  break; // one file per event is enough
+                }
+              }
+            }
+            // Bash: extract paths from command string
+            if (files.length === 0 && input.command) {
+              const cmd = String(input.command);
+              // Match any path-like token (contains / or common extensions)
+              const tokens = cmd.split(/[\s|;&]+/);
+              for (const tok of tokens) {
+                const clean = tok.replace(/^["']+|["']+$/g, '');
+                if (clean.includes('/') && !clean.startsWith('-') && !clean.startsWith('http') && clean.length > 2) {
+                  let rel = clean;
+                  if (projPrefix && rel.startsWith(projPrefix)) rel = rel.slice(projPrefix.length);
+                  else if (rel.startsWith('/')) rel = rel.replace(/^\/+/, '');
+                  if (rel && !rel.includes('*')) { files.push(rel); break; }
+                }
+              }
+            }
+            // Agent/sub-agent: check prompt for file references
+            if (files.length === 0 && input.prompt) {
+              const prompt = String(input.prompt);
+              const pathMatch = prompt.match(/(?:\/[\w.-]+){2,}/);
+              if (pathMatch) {
+                let rel = pathMatch[0];
+                if (projPrefix && rel.startsWith(projPrefix)) rel = rel.slice(projPrefix.length);
+                if (rel) files.push(rel.replace(/^\/+/, ''));
+              }
             }
             events.push({
               index: events.length,

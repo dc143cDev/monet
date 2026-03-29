@@ -386,6 +386,9 @@ function handleReplayRequest(sessionId: string) {
   const data = jsonlWatcher.getReplayData(sessionId);
   if (data) {
     console.log(`[Monet] Replay data: ${data.events.length} events, duration=${data.totalDuration}ms`);
+    for (const ev of data.events.slice(0, 5)) {
+      console.log(`[Monet]   event: ${ev.toolName} → ${ev.files.join(', ') || '(no files)'} @${ev.playbackTime}ms`);
+    }
     postToWebView({ type: 'replay-data', data });
   } else {
     console.log('[Monet] Replay: no data found for session', sessionId);
