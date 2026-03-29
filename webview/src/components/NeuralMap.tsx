@@ -163,21 +163,41 @@ export default function NeuralMap() {
     workerTrails.current.delete(sessionId);
     workerLastFile.current.delete(sessionId);
 
+    // Build a resolve function: map file paths to existing nodeSprite keys
+    function resolveFile(f: string): string | null {
+      if (!f || !st.nodeSprites) return null;
+      if (st.nodeSprites.has(f)) return f;
+      // Try stripping leading slashes
+      const stripped = f.replace(/^\/+/, '');
+      if (st.nodeSprites.has(stripped)) return stripped;
+      // Try matching by filename suffix (last path segments)
+      for (const key of st.nodeSprites.keys()) {
+        if (key.endsWith(f) || f.endsWith(key)) return key;
+      }
+      return null;
+    }
+
+    console.log(`[Monet] Replay started: ${events.length} events, session=${sessionId}`);
+
     function tick() {
       const elapsed = Date.now() - startedAt;
       if (elapsed >= 10000) {
         useGraph.getState().stopReplay();
         return;
       }
-      // Find events that should fire
       for (let i = lastIdx + 1; i < events.length; i++) {
         if (events[i].playbackTime <= elapsed) {
           const ev = events[i];
           lastIdx = i;
-          // Trigger visual effects for each file
+          // Resolve file paths to graph node IDs
+          const resolvedFiles: string[] = [];
           for (const f of ev.files) {
-            if (!f || !st.nodeSprites?.has(f)) continue;
-            activeNodes.current.set(f, {
+            const nodeId = resolveFile(f);
+            if (nodeId) resolvedFiles.push(nodeId);
+          }
+          // Trigger visual effects
+          for (const nodeId of resolvedFiles) {
+            activeNodes.current.set(nodeId, {
               color,
               intensity: ev.action === 'edit' || ev.action === 'write' ? 1.0 : 0.6,
               timestamp: Date.now(),
@@ -187,24 +207,23 @@ export default function NeuralMap() {
               action: ev.action,
               rivalSeverity: null,
             });
-            ripples.current.push({ nodeId: f, color, startTime: Date.now(), maxRadius: 20 });
+            ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
           }
           // Traveling particle + trail
-          const primaryFile = ev.files[0];
-          if (primaryFile) {
+          const primaryNode = resolvedFiles[0];
+          if (primaryNode) {
             const lastFile = workerLastFile.current.get(sessionId);
-            if (lastFile && lastFile !== primaryFile && st.nodeSprites?.has(lastFile) && st.nodeSprites?.has(primaryFile)) {
+            if (lastFile && lastFile !== primaryNode && st.nodeSprites?.has(lastFile)) {
               travelingParticles.current.push({
-                fromId: lastFile, toId: primaryFile, color, startTime: Date.now(), duration: 500,
+                fromId: lastFile, toId: primaryNode, color, startTime: Date.now(), duration: 500,
               });
             }
-            workerLastFile.current.set(sessionId, primaryFile);
-            // Trail
+            workerLastFile.current.set(sessionId, primaryNode);
             let trail = workerTrails.current.get(sessionId);
             if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
             const lastEntry = trail[trail.length - 1];
-            if (!lastEntry || lastEntry.nodeId !== primaryFile) {
-              trail.push({ nodeId: primaryFile, addedAt: Date.now() });
+            if (!lastEntry || lastEntry.nodeId !== primaryNode) {
+              trail.push({ nodeId: primaryNode, addedAt: Date.now() });
               if (trail.length > 30) trail.splice(0, trail.length - 30);
             }
           }
@@ -2117,27 +2136,64 @@ function updateFrame(st) {
     clusterGfx.clear();
     clusterGfx.alpha = 1.0; // always 1.0 — per-cluster alpha handled below
 
-    // Collect active directories: hovered node + all active session nodes
+    // Collect active directories for cluster highlighting
     const activeDirs = new Set<string>();
     const hoveredDir = hId ? st.nodeSprites.get(hId)?.node?.dir : null;
-    if (hoveredDir) {
-      activeDirs.add(hoveredDir);
-      // Add parent dirs
-      const parts = hoveredDir.split('/');
+    const focusedSessionSet: Set<string> | undefined = storeState.focusedSessions;
+    const hasFocusedForCluster = focusedSessionSet && focusedSessionSet.size > 0;
+    const isHoverOrFocus = !!hId || hasFocusedForCluster;
+
+    function addDirWithParents(dir: string) {
+      activeDirs.add(dir);
+      const parts = dir.split('/');
       for (let i = 1; i < parts.length; i++) activeDirs.add(parts.slice(0, i).join('/'));
     }
-    // Add dirs from active nodes (session activity)
-    if (activeMap) {
-      for (const [nodeId] of activeMap) {
-        const sprite = st.nodeSprites.get(nodeId);
-        if (sprite?.node?.dir) {
-          activeDirs.add(sprite.node.dir);
-          const parts = sprite.node.dir.split('/');
-          for (let i = 1; i < parts.length; i++) activeDirs.add(parts.slice(0, i).join('/'));
+
+    if (hoveredDir) {
+      addDirWithParents(hoveredDir);
+    }
+
+    // When session(s) are focused: collect dirs from their active nodes + trails
+    if (hasFocusedForCluster) {
+      if (activeMap) {
+        for (const [nodeId, act] of activeMap) {
+          const sid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
+          if (focusedSessionSet.has(sid) || focusedSessionSet.has(act.taskId)) {
+            const sprite = st.nodeSprites.get(nodeId);
+            if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
+          }
         }
       }
+      // Also from worker trails
+      if (st._workerTrailsRef?.current) {
+        for (const [wId, trail] of st._workerTrailsRef.current) {
+          const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
+          if (focusedSessionSet.has(wSid)) {
+            for (const entry of trail) {
+              const nodeId = entry.nodeId || entry;
+              const sprite = st.nodeSprites.get(nodeId);
+              if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
+            }
+          }
+        }
+      }
+      // From workerLastFile
+      if (st._workerLastFileRef?.current) {
+        for (const [wId, nodeId] of st._workerLastFileRef.current) {
+          const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
+          if (focusedSessionSet.has(wSid)) {
+            const sprite = st.nodeSprites.get(nodeId);
+            if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
+          }
+        }
+      }
+    } else if (hId && activeMap) {
+      // Node hover only (no session focus): show all active dirs
+      for (const [nodeId] of activeMap) {
+        const sprite = st.nodeSprites.get(nodeId);
+        if (sprite?.node?.dir) addDirWithParents(sprite.node.dir);
+      }
     }
-    const isHoverOrFocus = !!hId || (storeState.focusedSessions?.size > 0);
 
     for (const [dir, group] of Object.entries(dirGroupMap)) {
       if (group.nodes.length < 2) continue;
