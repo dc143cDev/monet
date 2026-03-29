@@ -2,24 +2,100 @@
  * SessionCards.tsx — Floating overlay showing active Claude Code sessions.
  *
  * Each card shows:
- * - Session color + Claude mascot icon (tinted)
+ * - Circular status icon (session-colored, action-aware)
  * - Session name (first prompt snippet or "Claude (id)")
  * - Model name
  * - Current activity (last tool use)
  * - Sub-agents (if any)
  * - Permission mode
  * - Elapsed time
+ *
+ * Click = permanent toggle (pin highlight on Neural Map)
+ * Hover = temporary highlight (clears on leave unless pinned)
  */
 
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useGraph, SessionInfo, FileActivity } from '../stores/useGraph';
 
-// Claude mascot SVG (octopus/jellyfish shape — simplified path)
-const CLAUDE_MASCOT = (
-  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-    <path d="M12 2C8.13 2 5 5.13 5 9c0 2.38 1.19 4.47 3 5.74V17c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-2.26c1.81-1.27 3-3.36 3-5.74 0-3.87-3.13-7-7-7zm-2 15v1c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-1h-4zm-1 3c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-.5H9v.5z"/>
+// ── Status-aware icon SVGs ──
+
+const ICON_SPARKLE = (
+  <svg viewBox="0 0 16 16" fill="currentColor">
+    <path d="M8 0l1.5 4.5L14 6l-4.5 1.5L8 12l-1.5-4.5L2 6l4.5-1.5z"/>
+    <path d="M12 10l.75 2.25L15 13l-2.25.75L12 16l-.75-2.25L9 13l2.25-.75z" opacity="0.6"/>
   </svg>
 );
+
+const ICON_READ = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="7" cy="7" r="4"/>
+    <line x1="10" y1="10" x2="14" y2="14"/>
+  </svg>
+);
+
+const ICON_EDIT = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M11.5 1.5l3 3L5 14H2v-3z"/>
+  </svg>
+);
+
+const ICON_SEARCH = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 4h12M4 8h8M6 12h4"/>
+  </svg>
+);
+
+const ICON_TERMINAL = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 4l4 4-4 4"/>
+    <line x1="9" y1="12" x2="13" y2="12"/>
+  </svg>
+);
+
+const ICON_THINKING = (
+  <svg viewBox="0 0 16 16" fill="currentColor">
+    <circle cx="3" cy="8" r="1.5" opacity="0.4"/>
+    <circle cx="8" cy="8" r="1.5" opacity="0.7"/>
+    <circle cx="13" cy="8" r="1.5" opacity="1"/>
+  </svg>
+);
+
+const ICON_ENDED = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <circle cx="8" cy="8" r="5"/>
+  </svg>
+);
+
+const ICON_GIT = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="8" cy="3.5" r="1.5"/>
+    <circle cx="8" cy="12.5" r="1.5"/>
+    <line x1="8" y1="5" x2="8" y2="11"/>
+  </svg>
+);
+
+const ICON_SAVED = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="3 8 6.5 11.5 13 5"/>
+  </svg>
+);
+
+function getStatusIcon(action: string | null, isThinking: boolean, isActive: boolean): React.ReactNode {
+  if (!isActive) return ICON_ENDED;
+  if (isThinking) return ICON_THINKING;
+  if (!action) return ICON_SPARKLE;
+  switch (action) {
+    case 'read': return ICON_READ;
+    case 'edit': case 'write': return ICON_EDIT;
+    case 'glob': case 'grep': return ICON_SEARCH;
+    case 'bash': return ICON_TERMINAL;
+    case 'git': return ICON_GIT;
+    case 'persisted': case 'commit': return ICON_SAVED;
+    default: return ICON_SPARKLE;
+  }
+}
+
+// ── Helpers ──
 
 const ACTION_LABELS: Record<string, string> = {
   read: 'Reading', edit: 'Editing', write: 'Writing',
@@ -62,12 +138,16 @@ function formatTime(ts: number): string {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+// ── Component ──
+
 export default function SessionCards() {
   const sessions = useGraph(s => s.sessions);
   const fileActivity = useGraph(s => s.fileActivity);
   const thinkingSessions = useGraph(s => s.thinkingSessions);
-  const focusedSession = useGraph(s => s.focusedSession);
-  const setFocusedSession = useGraph(s => s.setFocusedSession);
+  const focusedSessions = useGraph(s => s.focusedSessions);
+  const setFocusedSessions = useGraph(s => s.setFocusedSessions);
+  const addFocusedSession = useGraph(s => s.addFocusedSession);
+  const removeFocusedSession = useGraph(s => s.removeFocusedSession);
 
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
 
@@ -85,36 +165,30 @@ export default function SessionCards() {
     });
   }, [sessions]);
 
-  // Hover: set focused session (for map highlight)
-  // But if any cards are expanded/pinned, don't clear focus on leave
+  // Hover: temporarily add session to focused set
   const handleMouseEnter = useCallback((id: string) => {
-    setFocusedSession(id);
-  }, [setFocusedSession]);
+    addFocusedSession(id, 'hover');
+  }, [addFocusedSession]);
 
-  const handleMouseLeave = useCallback(() => {
-    // If expanded cards exist, keep the last-hovered or first expanded focused
-    if (expandedSessions.size > 0) return;
-    setFocusedSession(null);
-  }, [expandedSessions, setFocusedSession]);
+  // Hover leave: remove only hover-based focus (pinned sessions stay)
+  const handleMouseLeave = useCallback((id: string) => {
+    removeFocusedSession(id, 'hover');
+  }, [removeFocusedSession]);
 
-  // Click: toggle expansion + pin highlight
+  // Click: toggle permanent pin
   const handleClick = useCallback((id: string) => {
     setExpandedSessions(prev => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
+        removeFocusedSession(id, 'pin');
       } else {
         next.add(id);
-      }
-      // Update focus: if any expanded, focus the clicked one
-      if (next.size > 0) {
-        setFocusedSession(id);
-      } else {
-        setFocusedSession(null);
+        addFocusedSession(id, 'pin');
       }
       return next;
     });
-  }, [setFocusedSession]);
+  }, [addFocusedSession, removeFocusedSession]);
 
   // Close expanded card (X button)
   const handleClose = useCallback((e: React.MouseEvent, id: string) => {
@@ -122,15 +196,10 @@ export default function SessionCards() {
     setExpandedSessions(prev => {
       const next = new Set(prev);
       next.delete(id);
-      if (next.size === 0) {
-        setFocusedSession(null);
-      } else {
-        // Focus remaining expanded card
-        setFocusedSession(next.values().next().value);
-      }
+      removeFocusedSession(id, 'pin');
       return next;
     });
-  }, [setFocusedSession]);
+  }, [removeFocusedSession]);
 
   if (sessionList.length === 0) return null;
 
@@ -140,27 +209,23 @@ export default function SessionCards() {
         {sessionList.map(session => {
           const lastAct = getLastActivity(session.id, fileActivity);
           const isThinking = thinkingSessions.has(session.id);
-          const isFocused = focusedSession === session.id;
+          const isFocused = focusedSessions.has(session.id);
           const isExpanded = expandedSessions.has(session.id);
-          const isPinned = isExpanded; // pinned = expanded (highlight stays)
           const color = session.color || '#3b82f6';
 
           return (
             <div
               key={session.id}
-              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused || isPinned ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''}`}
+              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''}`}
               style={{ '--session-color': color } as React.CSSProperties}
               onMouseEnter={() => handleMouseEnter(session.id)}
-              onMouseLeave={handleMouseLeave}
+              onMouseLeave={() => handleMouseLeave(session.id)}
               onClick={() => handleClick(session.id)}
             >
-              {/* Top accent bar */}
-              <div className="session-card-accent" style={{ background: color }} />
-
-              {/* Header: mascot + name + close button if expanded */}
+              {/* Header: status icon + name + close/status */}
               <div className="session-card-header">
-                <span className="session-mascot" style={{ color }}>
-                  {CLAUDE_MASCOT}
+                <span className="session-status-icon" style={{ '--session-color': color } as React.CSSProperties}>
+                  {getStatusIcon(lastAct?.action || null, isThinking, session.isActive)}
                 </span>
                 <div className="session-card-title">
                   <span className="session-name">

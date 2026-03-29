@@ -16,6 +16,9 @@ body {
   color: var(--text-primary);
   background: var(--bg-primary);
   -webkit-font-smoothing: antialiased;
+  /* Override VSCode WebView default body padding */
+  padding: 0 !important;
+  margin: 0 !important;
 }
 
 .monet-root {
@@ -85,45 +88,50 @@ body {
     rgba(var(--bg-rgb, 9, 9, 11), 0.6) 40%,
     rgba(var(--bg-rgb, 9, 9, 11), 0.85) 100%
   );
-  padding: 40px 12px 8px;
+  padding: 40px 0 8px;
   pointer-events: none;
 }
 
 .session-cards-scroll {
   display: flex;
+  align-items: flex-end;
   gap: 8px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  overflow-y: visible;
+  padding: 0 8px 4px;
   pointer-events: auto;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255,255,255,0.1) transparent;
+  scrollbar-width: none;
+}
+.session-cards-scroll::-webkit-scrollbar {
+  display: none;
 }
 
 .session-card {
   flex: 0 0 auto;
   width: 220px;
   background: rgba(24, 24, 27, 0.75);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-radius: 10px;
   overflow: hidden;
   font-size: 11px;
   cursor: default;
-  transition: border-color 0.2s, box-shadow 0.2s;
+  transition: background 0.3s ease-out, border-color 0.3s ease-out, box-shadow 0.4s ease-out;
 }
 .session-card:hover,
 .session-card.session-focused {
-  border-color: var(--session-color, rgba(255,255,255,0.15));
-  box-shadow: 0 0 12px rgba(var(--session-color-rgb, 59, 130, 246), 0.15);
+  background: rgba(24, 24, 27, 0.88);
+  border-color: transparent;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--session-color, #3b82f6) 15%, transparent),
+    0 0 20px color-mix(in srgb, var(--session-color, #3b82f6) 22%, transparent),
+    0 0 40px color-mix(in srgb, var(--session-color, #3b82f6) 10%, transparent);
 }
 
 .session-card.session-ended {
   opacity: 0.5;
 }
 
-.session-card-accent {
-  height: 2px;
-  width: 100%;
-}
+/* accent bar removed — ambient glow replaces it */
 
 .session-card-header {
   display: flex;
@@ -132,10 +140,25 @@ body {
   padding: 8px 10px 4px;
 }
 
-.session-mascot {
-  flex: 0 0 18px;
+.session-status-icon {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--session-color, #3b82f6) 18%, transparent);
+  color: var(--session-color, #3b82f6);
+  transition: background 0.3s ease-out;
+}
+.session-status-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.session-card:hover .session-status-icon,
+.session-card.session-focused .session-status-icon {
+  background: color-mix(in srgb, var(--session-color, #3b82f6) 28%, transparent);
 }
 
 .session-card-title {
@@ -377,8 +400,12 @@ body {
 /* ── Expanded card ── */
 .session-card.session-expanded {
   width: 260px;
-  border-color: var(--session-color, rgba(255,255,255,0.2));
-  box-shadow: 0 0 16px rgba(var(--session-color-rgb, 59, 130, 246), 0.2);
+  background: rgba(24, 24, 27, 0.92);
+  border-color: transparent;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--session-color, #3b82f6) 20%, transparent),
+    0 0 28px color-mix(in srgb, var(--session-color, #3b82f6) 25%, transparent),
+    0 0 48px color-mix(in srgb, var(--session-color, #3b82f6) 12%, transparent);
 }
 
 .session-close-btn {

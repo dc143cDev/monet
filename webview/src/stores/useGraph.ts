@@ -100,9 +100,12 @@ interface GraphStore {
   selectedNodeId: string | null;
   hoveredNodeId: string | null;
   thinkingSessions: Set<string>;
-  focusedSession: string | null;
+  focusedSessions: Set<string>;       // sessions highlighted on Neural Map
+  _pinnedSessions: Set<string>;       // click-pinned (permanent until unclick)
+  _hoveredSessions: Set<string>;      // hover-added (temporary)
 
   // Compatibility fields (used by NeuralMap, ported from GraphView)
+  focusedSession: string | null;      // compat: first focused session or null
   focusedTeam: string | null;
   focusedWorkerId: string | null;
   workerHeartbeat: Record<string, number>;
@@ -124,6 +127,11 @@ interface GraphStore {
   updateSession: (session: SessionInfo) => void;
   removeSession: (sessionId: string) => void;
   setThinking: (sessionId: string, thinking: boolean) => void;
+  // Focus: multi-session Set with pin/hover layers
+  setFocusedSessions: (sessions: Set<string>) => void;
+  addFocusedSession: (sessionId: string, source: 'pin' | 'hover') => void;
+  removeFocusedSession: (sessionId: string, source: 'pin' | 'hover') => void;
+  /** @deprecated compat — use focusedSessions Set instead */
   setFocusedSession: (sessionId: string | null) => void;
   setConfig: (config: { projectPath: string; hookPort: number }) => void;
 }
@@ -135,6 +143,9 @@ export const useGraph = create<GraphStore>((set, get) => ({
   selectedNodeId: null,
   hoveredNodeId: null,
   thinkingSessions: new Set(),
+  focusedSessions: new Set(),
+  _pinnedSessions: new Set(),
+  _hoveredSessions: new Set(),
   focusedSession: null,
   focusedTeam: null,
   focusedWorkerId: null,
@@ -243,9 +254,64 @@ export const useGraph = create<GraphStore>((set, get) => ({
     return { thinkingSessions: next, thinkingWorkers: tw };
   }),
 
-  setFocusedSession: (sessionId) => set({
-    focusedSession: sessionId,
-    focusedTeam: sessionId, // compat with NeuralMap team focus
+  setFocusedSessions: (sessions) => {
+    const first = sessions.size > 0 ? sessions.values().next().value : null;
+    set({
+      focusedSessions: sessions,
+      focusedSession: first,
+      focusedTeam: first,
+    });
+  },
+
+  addFocusedSession: (sessionId, source) => set(s => {
+    const pinned = new Set(s._pinnedSessions);
+    const hovered = new Set(s._hoveredSessions);
+    if (source === 'pin') pinned.add(sessionId);
+    else hovered.add(sessionId);
+    const merged = new Set([...pinned, ...hovered]);
+    const first = merged.size > 0 ? merged.values().next().value : null;
+    return {
+      _pinnedSessions: pinned,
+      _hoveredSessions: hovered,
+      focusedSessions: merged,
+      focusedSession: first,
+      focusedTeam: first,
+    };
+  }),
+
+  removeFocusedSession: (sessionId, source) => set(s => {
+    const pinned = new Set(s._pinnedSessions);
+    const hovered = new Set(s._hoveredSessions);
+    if (source === 'pin') pinned.delete(sessionId);
+    else hovered.delete(sessionId);
+    const merged = new Set([...pinned, ...hovered]);
+    const first = merged.size > 0 ? merged.values().next().value : null;
+    return {
+      _pinnedSessions: pinned,
+      _hoveredSessions: hovered,
+      focusedSessions: merged,
+      focusedSession: first,
+      focusedTeam: first,
+    };
+  }),
+
+  /** @deprecated compat shim */
+  setFocusedSession: (sessionId) => set(s => {
+    if (!sessionId) {
+      return {
+        _pinnedSessions: new Set(),
+        _hoveredSessions: new Set(),
+        focusedSessions: new Set(),
+        focusedSession: null,
+        focusedTeam: null,
+      };
+    }
+    const merged = new Set([sessionId]);
+    return {
+      focusedSessions: merged,
+      focusedSession: sessionId,
+      focusedTeam: sessionId,
+    };
   }),
 
   setConfig: (config) => set({ projectPath: config.projectPath, hookPort: config.hookPort }),

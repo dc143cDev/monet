@@ -878,7 +878,7 @@ export default function NeuralMap() {
         // Activate hover animation when session is focused (from SessionCards hover)
         // Single getState() snapshot per tick — cached on st for updateFrame + updateHoverState
         st._storeSnapshot = useGraph.getState();
-        const hasFocused = !!st._storeSnapshot.focusedSession;
+        const hasFocused = st._storeSnapshot.focusedSessions?.size > 0;
         if (hasFocused && !hoverAnimating) hoverAnimating = true;
 
         if (hoverAnimating) {
@@ -1448,57 +1448,74 @@ function updateHoverState(st) {
   const hId = st._hoveredRef?.current;
   const neighbors = hId && st.adjacency?.[hId] ? st.adjacency[hId] : null;
   const hoverStore = st._storeSnapshot || useGraph.getState();
-  const currentFocused = hoverStore.focusedSession;
+  // Multi-session focus: Set of session IDs (pinned + hovered)
+  const focusedSet: Set<string> | undefined = hoverStore.focusedSessions;
+  const hasFocused = focusedSet && focusedSet.size > 0;
   // Asymmetric easing: appearing = fast (0.15), disappearing = slow (0.05)
   let needsMore = false;
 
   // Find hovered node's directory for cluster highlighting
   const hoveredDir = hId ? st.nodeSprites.get(hId)?.node?.dir : null;
 
-  // ── Session focus dimming: when a session card is hovered and no node is hovered ──
-  if (currentFocused && !hId) {
-    // Collect all nodes touched by this session (active nodes + last file + trails)
-    const sessionNodeIds = new Set();
+  /** Check if a session/task ID belongs to any focused session */
+  function isFocusedId(id: string | undefined): boolean {
+    if (!id || !focusedSet) return false;
+    if (focusedSet.has(id)) return true;
+    // taskId = "sessionId:agentId" — check parent session
+    const colonIdx = id.indexOf(':');
+    if (colonIdx > 0 && focusedSet.has(id.slice(0, colonIdx))) return true;
+    return false;
+  }
+
+  // ── Session focus dimming: when session card(s) are focused and no node is hovered ──
+  if (hasFocused && !hId) {
+    // Collect all nodes touched by ANY focused session
+    const sessionNodeIds = new Set<string>();
     if (st._activeNodesRef?.current) {
       for (const [nodeId, act] of st._activeNodesRef.current) {
         const actSid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
-        if (actSid === currentFocused || act.taskId === currentFocused
-            || act.taskId?.startsWith(currentFocused + ':')) {
+        if (isFocusedId(actSid) || isFocusedId(act.taskId)) {
           sessionNodeIds.add(nodeId);
         }
       }
     }
     if (st._workerLastFileRef?.current) {
-      // Check all worker entries that belong to the focused session
       for (const [wId, nodeId] of st._workerLastFileRef.current) {
         const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
-        if (wSid === currentFocused) sessionNodeIds.add(nodeId);
+        if (isFocusedId(wSid)) sessionNodeIds.add(nodeId);
       }
     }
     if (st._workerTrailsRef?.current) {
       for (const [wId, trail] of st._workerTrailsRef.current) {
         const wSid = wId.includes(':') ? wId.split(':')[0] : wId;
-        if (wSid === currentFocused) {
+        if (isFocusedId(wSid)) {
           for (const entry of trail) sessionNodeIds.add(entry.nodeId || entry);
         }
       }
     }
 
-    const sessionInfo = hoverStore.sessions?.get?.(currentFocused);
-    const sessionColor = sessionInfo?.color || '#60a5fa';
-
     for (const [id, sprite] of st.nodeSprites) {
       const isSessionNode = sessionNodeIds.has(id);
       const targetAlpha = isSessionNode ? 1.0 : 0.008;
       const diff = targetAlpha - sprite.container.alpha;
-      if (Math.abs(diff) <= 0.005) continue; // already at target — skip
-      const speed = diff > 0 ? 0.15 : 0.05;
-      sprite.container.alpha += diff * speed;
-      needsMore = true;
-      // Boost glow on session nodes during hover
+      if (Math.abs(diff) > 0.005) {
+        const speed = diff > 0 ? 0.15 : 0.05;
+        sprite.container.alpha += diff * speed;
+        needsMore = true;
+      } else {
+        sprite.container.alpha = targetAlpha;
+      }
+      // Boost glow on session nodes — pick session color from first matching session
       if (isSessionNode && sprite.glow) {
+        let glowColor = '#60a5fa';
+        const act = st._activeNodesRef?.current?.get(id);
+        if (act) {
+          const sid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
+          const sInfo = hoverStore.sessions?.get?.(sid);
+          if (sInfo?.color) glowColor = sInfo.color;
+        }
         sprite.glow.visible = true;
-        sprite.glow.tint = cssColorToHex(sessionColor);
+        sprite.glow.tint = cssColorToHex(glowColor);
         sprite.glow.alpha = Math.max(sprite.glow.alpha, 0.25);
         const boostScale = (sprite.nodeR * 2 + 20) / (st.sharedTextures?.texSize || 64);
         sprite.glow.scale.set(boostScale);
@@ -1528,10 +1545,13 @@ function updateHoverState(st) {
         targetAlpha = 0.008;
       }
       const diff = targetAlpha - sprite.container.alpha;
-      if (Math.abs(diff) <= 0.005) continue; // already at target — skip
-      const speed = diff > 0 ? 0.15 : 0.05;
-      sprite.container.alpha += diff * speed;
-      needsMore = true;
+      if (Math.abs(diff) > 0.005) {
+        const speed = diff > 0 ? 0.15 : 0.05;
+        sprite.container.alpha += diff * speed;
+        needsMore = true;
+      } else {
+        sprite.container.alpha = targetAlpha;
+      }
     }
 
     // Restore edge alpha when no focus and no hover
@@ -1550,9 +1570,9 @@ function updateHoverState(st) {
   if (st.clusterLabels) {
     for (const [dir, lbl] of st.clusterLabels) {
       let targetLblAlpha;
-      if (!hId && !currentFocused) {
+      if (!hId && !hasFocused) {
         targetLblAlpha = lbl._baseAlpha || (isDarkTheme() ? 0.50 : 0.40); // restore natural
-      } else if (currentFocused && !hId) {
+      } else if (hasFocused && !hId) {
         targetLblAlpha = 0.05; // dim during session focus
       } else if (hoveredDir && (dir === hoveredDir || hoveredDir.startsWith(dir + '/'))) {
         targetLblAlpha = 0.7; // Strong highlight for hovered cluster
@@ -1616,7 +1636,10 @@ function updateFrame(st) {
   const now = Date.now();
   const scale = st.world.scale.x;
   const storeState = st._storeSnapshot || useGraph.getState();
-  const currentFocused = storeState.focusedSession || storeState.focusedWorkerId;
+  const focusedSet: Set<string> | undefined = storeState.focusedSessions;
+  const hasFocusedSessions = focusedSet && focusedSet.size > 0;
+  // compat: single focusedWorkerId (legacy monet_core)
+  const currentFocused = hasFocusedSessions ? focusedSet : null;
   const showDirEdges = st.importEdgeCount === 0;
   const activeMap = st._activeNodesRef?.current;
   const dirGroupMap = st._dirGroupsRef?.current || {};
@@ -1700,11 +1723,10 @@ function updateFrame(st) {
       } else {
         activeMap.delete(node.id);
       }
-      if (glowIntensity > 0 && currentFocused) {
-        // Match: taskId is sessionId or sessionId:agentId — both belong to the focused session
-        const belongsToFocused = activity.taskId === currentFocused
-          || activity.taskId?.startsWith(currentFocused + ':')
-          || activity.sessionId === currentFocused;
+      if (glowIntensity > 0 && hasFocusedSessions) {
+        // Match: taskId or sessionId belongs to any focused session
+        const sid = activity.sessionId || (activity.taskId?.includes(':') ? activity.taskId.split(':')[0] : activity.taskId);
+        const belongsToFocused = focusedSet.has(sid) || focusedSet.has(activity.taskId);
         if (!belongsToFocused) glowIntensity *= 0.15;
       }
       if (activity.action === 'commit') isCommitted = true;
@@ -1920,11 +1942,10 @@ function updateFrame(st) {
     const currentDotScale = Math.max(0.5, Math.min(1.0, (scale - 0.3) / 0.4));
     sprite.circle.scale.set(currentDotScale * sprite._baseScale * hoverScale);
 
-    // ── Session focus: dim entire node (circle + label) when another session is focused ──
-    if (currentFocused) {
-      const actSid = activity?.sessionId || activity?.taskId;
-      const belongsToFocused = actSid === currentFocused
-        || actSid?.startsWith(currentFocused + ':');
+    // ── Session focus: dim entire node (circle + label) when session(s) are focused ──
+    if (hasFocusedSessions) {
+      const actSid = activity?.sessionId || (activity?.taskId?.includes(':') ? activity.taskId.split(':')[0] : activity?.taskId);
+      const belongsToFocused = (actSid && focusedSet.has(actSid)) || (activity?.taskId && focusedSet.has(activity.taskId));
       const targetAlpha = belongsToFocused ? 1.0 : 0.08;
       // Smooth lerp
       sprite.container.alpha += (targetAlpha - sprite.container.alpha) * 0.12;
@@ -2178,10 +2199,9 @@ function updateFrame(st) {
       const sessionInfo = storeState.sessions?.get?.(sessionId);
       const isAlive = (now - lastHB) < 5000 || taskState === 'running' || sessionInfo?.isActive;
       // Is this worker's team/session focused?
-      const focusedSession = storeState.focusedSession;
-      let isFocusedTeam = !focTeamId && !focusedSession; // no focus = all visible
-      if (focusedSession) {
-        isFocusedTeam = sessionId === focusedSession;
+      let isFocusedTeam = !focTeamId && !hasFocusedSessions; // no focus = all visible
+      if (hasFocusedSessions) {
+        isFocusedTeam = focusedSet.has(sessionId);
       } else if (focTeamId) {
         const focTeam = storeState.teams?.[focTeamId];
         isFocusedTeam = focTeam?.workers?.includes(taskId) || false;
