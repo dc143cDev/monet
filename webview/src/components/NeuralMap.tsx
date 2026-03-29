@@ -23,6 +23,10 @@ export default function NeuralMap() {
   const tasks = useGraph(s => s.tasks);
   const teams = useGraph(s => s.teams);
   const sessions = useGraph(s => s.sessions);
+  const editConflicts = useGraph(s => s.editConflicts);
+  const replayState = useGraph(s => s.replayState);
+  const fileContentCache = useGraph(s => s.fileContentCache);
+  const fileHistoryCache = useGraph(s => s.fileHistoryCache);
 
   const containerRef = useRef(null);
   const [selectedNode, setSelectedNode] = useState(null);
@@ -117,6 +121,85 @@ export default function NeuralMap() {
     for (const [id, t] of Object.entries(tasks)) next[id] = t.state;
     prevTaskStates.current = next;
   }, [tasks]);
+
+  // ── Edit conflict → rivalRing ──
+  useEffect(() => {
+    if (!editConflicts || editConflicts.length === 0) return;
+    for (const conflict of editConflicts) {
+      const existing = activeNodes.current.get(conflict.filePath);
+      if (existing) {
+        existing.rivalSeverity = conflict.severity === 'critical' ? 'critical' : 'major';
+      } else {
+        activeNodes.current.set(conflict.filePath, {
+          color: '#ef4444',
+          intensity: 0.8,
+          timestamp: Date.now(),
+          lastSeenAt: Date.now(),
+          taskId: conflict.sessions[0],
+          taskName: 'Conflict',
+          action: 'edit',
+          rivalSeverity: conflict.severity === 'critical' ? 'critical' : 'major',
+        });
+      }
+    }
+  }, [editConflicts]);
+
+  // ── Replay engine — tick in animation frame ──
+  useEffect(() => {
+    if (!replayState?.active) return;
+    const st = stateRef.current;
+    const { events, startedAt, sessionId } = replayState;
+    let raf: number;
+    let lastIdx = -1;
+
+    const wcm = workerColorMap.current;
+    const color = wcm.get(sessionId) || '#60a5fa';
+
+    function tick() {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= 10000) {
+        useGraph.getState().stopReplay();
+        return;
+      }
+      // Find events that should fire
+      for (let i = lastIdx + 1; i < events.length; i++) {
+        if (events[i].playbackTime <= elapsed) {
+          const ev = events[i];
+          lastIdx = i;
+          // Trigger visual effects for each file
+          for (const f of ev.files) {
+            const nodeId = f.replace(/^\/+/, '');
+            if (!st.nodeSprites?.has(nodeId)) continue;
+            activeNodes.current.set(nodeId, {
+              color,
+              intensity: ev.action === 'edit' || ev.action === 'write' ? 1.0 : 0.6,
+              timestamp: Date.now(),
+              lastSeenAt: Date.now(),
+              taskId: sessionId,
+              taskName: 'Replay',
+              action: ev.action,
+              rivalSeverity: null,
+              _isReplay: true,
+            });
+            ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
+          }
+          // Traveling particle between consecutive events
+          if (ev.index > 0 && events[ev.index - 1]?.files[0] && ev.files[0]) {
+            const fromId = events[ev.index - 1].files[0].replace(/^\/+/, '');
+            const toId = ev.files[0].replace(/^\/+/, '');
+            if (fromId !== toId && st.nodeSprites?.has(fromId) && st.nodeSprites?.has(toId)) {
+              travelingParticles.current.push({
+                fromId, toId, color, startTime: Date.now(), duration: 600,
+              });
+            }
+          }
+        } else break;
+      }
+      raf = requestAnimationFrame(tick);
+    }
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [replayState?.active, replayState?.startedAt]);
 
   // ── File activity processing — unified matching ──
   // Resolves files to actual graph node IDs via:
@@ -706,6 +789,14 @@ export default function NeuralMap() {
             y: my - 10,
           });
           app.canvas.style.cursor = 'pointer';
+          // Request file content + history on hover (debounced via cache)
+          const store = useGraph.getState();
+          if (!store.fileContentCache.has(node.id)) {
+            postToExtension({ type: 'request-file-content', filePath: node.id });
+          }
+          if (!store.fileHistoryCache.has(node.id)) {
+            postToExtension({ type: 'request-file-history', filePath: node.id });
+          }
         } else {
           setTooltip(null);
           app.canvas.style.cursor = 'default';
@@ -1104,91 +1195,113 @@ export default function NeuralMap() {
 
   return (
     <div ref={containerRef} className="graph-view" style={{ position: 'relative' }}>
-      {tooltip && (
-        <div className="node-tooltip-card" style={{
-          position: 'absolute',
-          left: tooltip.x,
-          top: tooltip.y,
-          pointerEvents: 'none',
-          zIndex: 100,
-        }}>
-          {/* Header: colored accent + filename */}
-          <div className="node-tooltip-accent" style={{ background: getNodeColor(tooltip.node) }} />
-          <div className="node-tooltip-header">
-            <span className="node-tooltip-dot" style={{ color: getNodeColor(tooltip.node) }}>{'\u25cf'}</span>
-            <span className="node-tooltip-name">{tooltip.node.name}</span>
-            <span className="node-tooltip-ext">{tooltip.node.ext}</span>
-          </div>
+      {tooltip && (() => {
+        const nodeColor = getNodeColor(tooltip.node);
+        const actOnNode = activeNodes.current?.get(tooltip.node.id);
+        const sessionColor = actOnNode ? (workerColorMap.current?.get(actOnNode.taskId || actOnNode.sessionId) || nodeColor) : nodeColor;
+        const fcData = fileContentCache.get(tooltip.node.id);
+        const fhData = fileHistoryCache.get(tooltip.node.id);
+        const actionLabels = { read: 'read', edit: 'edited', write: 'wrote', glob: 'scanned', grep: 'searched', persisted: 'saved', commit: 'committed' };
 
-          {/* Path */}
-          <div className="node-tooltip-path">{tooltip.node.dir || '(root)'}</div>
+        return (
+          <div className="node-tooltip-card" style={{
+            position: 'absolute',
+            left: tooltip.x,
+            top: tooltip.y,
+            pointerEvents: 'none',
+            zIndex: 100,
+            '--session-color': sessionColor,
+          } as React.CSSProperties}>
+            {/* Header */}
+            <div className="node-tooltip-header">
+              <span className="node-tooltip-dot" style={{ color: nodeColor }}>{'\u25cf'}</span>
+              <span className="node-tooltip-name">{tooltip.node.name}</span>
+              <span className="node-tooltip-ext">{tooltip.node.ext}</span>
+            </div>
 
-          {/* Meta row: size + lines + git status */}
-          <div className="node-tooltip-meta">
-            <span>{tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}</span>
-            {tooltip.node.lineCount > 0 && (
-              <span>{'\u00b7'} {tooltip.node.lineCount.toLocaleString()} lines</span>
-            )}
-            {tooltip.node.gitStatus && tooltip.node.gitStatus !== 'clean' && (
-              <span style={{
-                color: tooltip.node.gitStatus === 'modified' ? '#f59e0b'
-                     : tooltip.node.gitStatus === 'staged' ? '#4ade80' : '#71717a'
-              }}>
-                {'\u00b7'} {tooltip.node.gitStatus}
-              </span>
-            )}
-          </div>
+            {/* Path */}
+            <div className="node-tooltip-path">{tooltip.node.dir || '(root)'}</div>
 
-          {/* Image/SVG type indicator */}
-          {['.png','.jpg','.jpeg','.gif','.webp','.bmp','.ico'].includes(tooltip.node.ext) && (
-            <div className="node-tooltip-preview-badge">Image</div>
-          )}
-          {tooltip.node.ext === '.svg' && (
-            <div className="node-tooltip-preview-badge">SVG</div>
-          )}
+            {/* Meta row */}
+            <div className="node-tooltip-meta">
+              <span>{tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}</span>
+              {tooltip.node.lineCount > 0 && (
+                <span>{'\u00b7'} {tooltip.node.lineCount.toLocaleString()} lines</span>
+              )}
+              {tooltip.node.gitStatus && tooltip.node.gitStatus !== 'clean' && (
+                <span style={{
+                  color: tooltip.node.gitStatus === 'modified' ? '#f59e0b'
+                       : tooltip.node.gitStatus === 'staged' ? '#4ade80' : '#71717a'
+                }}>
+                  {'\u00b7'} {tooltip.node.gitStatus}
+                </span>
+              )}
+            </div>
 
-          {/* Session activity on this node */}
-          {(() => {
-            // Collect all sessions that touched this file
-            const activities = [];
-            if (activeNodes.current) {
-              const act = activeNodes.current.get(tooltip.node.id);
-              if (act) activities.push(act);
-            }
-            // Also check recent fileActivity for historical touches
-            const recentActs = [];
-            const seen = new Set();
-            for (let i = fileActivity.length - 1; i >= 0 && recentActs.length < 5; i--) {
-              const a = fileActivity[i];
-              if (a.files?.includes(tooltip.node.id) && !seen.has(a.sessionId)) {
-                seen.add(a.sessionId);
-                recentActs.push(a);
-              }
-            }
-            if (recentActs.length === 0 && activities.length === 0) return null;
-            const actionLabels = {
-              read: 'read', edit: 'edited', write: 'wrote',
-              glob: 'scanned', grep: 'searched', persisted: 'saved', commit: 'committed',
-            };
-            const allActs = recentActs.length > 0 ? recentActs : activities;
-            return (
-              <div className="node-tooltip-sessions">
-                {allActs.map((act, i) => {
-                  const wcm = workerColorMap.current;
-                  const c = wcm?.get(act.taskId || act.sessionId) || wcm?.get(act.sessionId) || act.color || '#60a5fa';
+            {/* File content preview with edit highlights */}
+            {fcData && (
+              <div className="node-tooltip-preview">
+                {fcData.content.split('\n').slice(0, 15).map((line, i) => {
+                  const lineNum = i + 1;
+                  const isEdited = fcData.editRanges?.some(r => lineNum >= r.startLine && lineNum <= r.endLine);
                   return (
-                    <div key={i} className="node-tooltip-session-row">
-                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
-                      <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
-                      <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
+                    <div key={i} className={`tooltip-preview-line ${isEdited ? 'tooltip-line-edited' : ''}`}>
+                      <span className="tooltip-line-num">{lineNum}</span>
+                      <span className="tooltip-line-code">{line || ' '}</span>
+                      {isEdited && <span className="tooltip-line-bar" style={{ background: sessionColor }} />}
                     </div>
                   );
                 })}
               </div>
-            );
-          })()}
-        </div>
-      )}
+            )}
+
+            {/* JSONL-sourced activity history */}
+            {fhData && fhData.length > 0 && (
+              <div className="node-tooltip-sessions">
+                {fhData.slice(-8).reverse().map((entry, i) => {
+                  const c = workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
+                  return (
+                    <div key={i} className="node-tooltip-session-row">
+                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
+                      <span className="node-tooltip-session-name">{entry.sessionId.slice(0, 8)}</span>
+                      <span className="node-tooltip-session-action">{actionLabels[entry.action] || entry.action}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Fallback: live activity data if no JSONL history yet */}
+            {(!fhData || fhData.length === 0) && (() => {
+              const recentActs = [];
+              const seen = new Set();
+              for (let i = fileActivity.length - 1; i >= 0 && recentActs.length < 5; i--) {
+                const a = fileActivity[i];
+                if (a.files?.includes(tooltip.node.id) && !seen.has(a.sessionId)) {
+                  seen.add(a.sessionId);
+                  recentActs.push(a);
+                }
+              }
+              if (recentActs.length === 0) return null;
+              return (
+                <div className="node-tooltip-sessions">
+                  {recentActs.map((act, i) => {
+                    const wcm = workerColorMap.current;
+                    const c = wcm?.get(act.taskId || act.sessionId) || act.color || '#60a5fa';
+                    return (
+                      <div key={i} className="node-tooltip-session-row">
+                        <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
+                        <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
+                        <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+        );
+      })()}
 
       {selectedNode && (
         <div className="node-detail-panel">

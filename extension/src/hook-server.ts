@@ -10,6 +10,7 @@ import { HookEvent, FileActivity } from './types';
 
 export type HookEventHandler = (activity: FileActivity) => void;
 export type SessionEventHandler = (event: { type: 'start' | 'end' | 'thinking'; sessionId: string; agentId?: string }) => void;
+export type PermissionEventHandler = (event: { type: 'pre' | 'post'; sessionId: string; toolName: string; toolUseId: string; filePath?: string }) => void;
 
 // Map tool names to action types
 const TOOL_ACTION_MAP: Record<string, FileActivity['action']> = {
@@ -199,12 +200,14 @@ export class HookServer {
   private _port = 0;
   private onActivity: HookEventHandler;
   private onSession: SessionEventHandler;
+  private onPermission: PermissionEventHandler | null;
   private projectPath = '';
   private _externalSessions = new Set<string>(); // sessions launched elsewhere but touching our files
 
-  constructor(onActivity: HookEventHandler, onSession: SessionEventHandler) {
+  constructor(onActivity: HookEventHandler, onSession: SessionEventHandler, onPermission?: PermissionEventHandler) {
     this.onActivity = onActivity;
     this.onSession = onSession;
+    this.onPermission = onPermission || null;
   }
 
   /** Set workspace path for project filtering */
@@ -317,10 +320,23 @@ export class HookServer {
     // PostToolUse/PreToolUse: accept if cwd matches OR file paths reference this project
     if (!cwdMatch && !fileMatch && !isKnownExternal) return;
 
-    if (eventName === 'PostToolUse' || eventName === 'PreToolUse') {
+    if (eventName === 'PostToolUse') {
       const activity = normalizeHookEvent(event, this.projectPath);
       if (activity) {
         this.onActivity(activity);
+      }
+      // Permission tracking: resolve pending PreToolUse
+      if (this.onPermission && event.tool_use_id) {
+        this.onPermission({ type: 'post', sessionId: event.session_id, toolName: event.tool_name || '', toolUseId: event.tool_use_id });
+      }
+    }
+
+    if (eventName === 'PreToolUse') {
+      // Permission tracking: signal that a tool is waiting for approval
+      const toolName = event.tool_name || '';
+      if (this.onPermission && event.tool_use_id) {
+        const filePath = typeof event.tool_input?.file_path === 'string' ? event.tool_input.file_path : undefined;
+        this.onPermission({ type: 'pre', sessionId: event.session_id, toolName, toolUseId: event.tool_use_id, filePath });
       }
     }
 

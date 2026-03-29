@@ -101,7 +101,9 @@ export interface SessionInfo {
   subAgents: SubAgentInfo[];   // sub-agents spawned by this session
   color?: string;              // assigned session color (hex)
   lastActivity?: number;       // timestamp of last seen activity
-}
+  // Phase 2: token/cost
+  tokenUsage?: TokenUsage;
+  estimatedCost?: number;      // USD
 
 // ============================================================
 // Node Activity History (for hover card)
@@ -116,6 +118,75 @@ export interface NodeActivityEntry {
 }
 
 // ============================================================
+// Token/Cost Tracking
+// ============================================================
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+}
+
+// ============================================================
+// Edit Conflict Detection
+// ============================================================
+
+export interface EditConflict {
+  filePath: string;
+  sessions: string[];
+  severity: 'warning' | 'critical';
+  detectedAt: number;
+}
+
+// ============================================================
+// Permission Alert
+// ============================================================
+
+export interface PermissionAlert {
+  sessionId: string;
+  toolName: string;
+  toolUseId: string;
+  filePath?: string;
+  startedAt: number;
+  resolved: boolean;
+}
+
+// ============================================================
+// File Activity History (JSONL-sourced, for tooltip)
+// ============================================================
+
+export interface FileHistoryEntry {
+  sessionId: string;
+  action: FileActivity['action'];
+  toolName: string;
+  timestamp: number;
+  editInfo?: {
+    oldString?: string;
+    newString?: string;
+  };
+}
+
+// ============================================================
+// Session Replay
+// ============================================================
+
+export interface ReplayEvent {
+  index: number;
+  action: FileActivity['action'];
+  toolName: string;
+  files: string[];
+  timestamp: number;
+  playbackTime: number;
+}
+
+export interface SessionReplayData {
+  sessionId: string;
+  events: ReplayEvent[];
+  totalDuration: number;
+}
+
+// ============================================================
 // Extension ↔ WebView Messages (postMessage protocol)
 // ============================================================
 
@@ -127,11 +198,21 @@ export type ExtToWebMessage =
   | { type: 'session-update'; data: SessionInfo }
   | { type: 'session-end'; data: { sessionId: string } }
   | { type: 'thinking'; data: { sessionId: string } }
-  | { type: 'config'; data: { projectPath: string; hookPort: number } };
+  | { type: 'config'; data: { projectPath: string; hookPort: number } }
+  // Phase 2
+  | { type: 'edit-conflicts'; data: EditConflict[] }
+  | { type: 'permission-alert'; data: PermissionAlert }
+  | { type: 'file-content'; data: { filePath: string; content: string; language: string; editRanges?: Array<{ startLine: number; endLine: number; sessionId: string }> } }
+  | { type: 'file-history'; data: { filePath: string; entries: FileHistoryEntry[] } }
+  | { type: 'replay-data'; data: SessionReplayData };
 
 /** WebView → Extension */
 export type WebToExtMessage =
   | { type: 'ready' }
   | { type: 'request-graph' }
   | { type: 'node-selected'; nodeId: string }
-  | { type: 'open-file'; filePath: string };
+  | { type: 'open-file'; filePath: string }
+  // Phase 2
+  | { type: 'request-file-content'; filePath: string }
+  | { type: 'request-file-history'; filePath: string }
+  | { type: 'request-replay'; sessionId: string };

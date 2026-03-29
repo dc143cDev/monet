@@ -260,18 +260,18 @@ body {
 /* ── Node tooltip card ── */
 .node-tooltip-card {
   background: rgba(18, 18, 22, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  overflow: hidden;
-  min-width: 180px;
-  max-width: 280px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  overflow: visible;
+  min-width: 200px;
+  max-width: 320px;
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5), 0 0 1px rgba(255, 255, 255, 0.1);
   font-size: 11px;
   line-height: 1.4;
 }
 
+/* accent bar removed — glow replaces it */
 .node-tooltip-accent {
   height: 2px;
   width: 100%;
@@ -490,4 +490,135 @@ body {
   color: var(--text-muted, #52525b);
   font-size: 9px;
   padding: 8px 0;
+}
+
+/* ── Phase 2: Token/Cost ── */
+.session-tokens {
+  font-family: var(--font-mono, monospace);
+  font-size: 9px;
+  color: var(--text-muted, #71717a);
+  opacity: 0.8;
+}
+
+/* ── Phase 2: Conflict Badge ── */
+.session-conflict-badge {
+  margin: 0 10px 4px;
+  display: inline-block;
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-family: var(--font-mono, monospace);
+  color: #ef4444;
+}
+
+/* ── Phase 2: Permission Alert ── */
+@keyframes permission-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.15); opacity: 0.7; }
+}
+.session-card.session-permission-waiting .session-status-icon {
+  animation: permission-pulse 1.2s ease-in-out infinite;
+  background: color-mix(in srgb, #f59e0b 25%, transparent);
+  color: #f59e0b;
+}
+.session-card.session-permission-waiting {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, #f59e0b 20%, transparent),
+    0 0 24px color-mix(in srgb, #f59e0b 25%, transparent) !important;
+}
+
+/* ── Phase 2: Replay ── */
+.session-replay-container {
+  padding: 4px 10px;
+}
+.session-replay-bar {
+  height: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.session-replay-progress {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.1s linear;
+}
+.session-replay-btn {
+  flex: 0 0 auto;
+  background: none;
+  border: none;
+  color: var(--text-muted, #71717a);
+  cursor: pointer;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  transition: color 0.15s, background 0.15s;
+}
+.session-replay-btn:hover {
+  color: var(--text-primary, #f4f4f5);
+  background: rgba(255, 255, 255, 0.1);
+}
+.session-replay-btn svg {
+  width: 10px;
+  height: 10px;
+}
+
+/* ── Phase 2: Tooltip Enhancement ── */
+.node-tooltip-card {
+  overflow: visible;
+  box-shadow:
+    0 8px 32px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(255, 255, 255, 0.1),
+    0 0 20px color-mix(in srgb, var(--session-color, transparent) 15%, transparent);
+  transition: box-shadow 0.3s ease-out;
+}
+
+/* File content preview */
+.node-tooltip-preview {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  max-height: 180px;
+  overflow: hidden;
+  font-family: var(--font-mono, monospace);
+  font-size: 9px;
+  line-height: 1.45;
+  padding: 4px 0;
+  mask-image: linear-gradient(to bottom, black 80%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 80%, transparent 100%);
+}
+.tooltip-preview-line {
+  display: flex;
+  position: relative;
+  padding: 0 8px 0 0;
+  min-height: 13px;
+}
+.tooltip-preview-line.tooltip-line-edited {
+  background: rgba(245, 158, 11, 0.08);
+}
+.tooltip-line-num {
+  flex: 0 0 28px;
+  text-align: right;
+  color: var(--text-muted, #52525b);
+  padding-right: 6px;
+  user-select: none;
+  opacity: 0.5;
+}
+.tooltip-line-code {
+  flex: 1;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary, #a1a1aa);
+}
+.tooltip-line-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
 }

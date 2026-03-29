@@ -15,7 +15,8 @@
  */
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { useGraph, SessionInfo, FileActivity } from '../stores/useGraph';
+import { useGraph, SessionInfo, FileActivity, EditConflict } from '../stores/useGraph';
+import { postToExtension } from '../lib/vscode-bridge';
 
 // ── Status-aware icon SVGs ──
 
@@ -80,7 +81,28 @@ const ICON_SAVED = (
   </svg>
 );
 
-function getStatusIcon(action: string | null, isThinking: boolean, isActive: boolean): React.ReactNode {
+const ICON_PERMISSION = (
+  <svg viewBox="0 0 16 16" fill="currentColor">
+    <path d="M8 1L1 14h14L8 1zm0 3.5l4.5 8h-9L8 4.5z" opacity="0.3"/>
+    <rect x="7.25" y="6.5" width="1.5" height="3.5" rx="0.5"/>
+    <circle cx="8" cy="11.5" r="0.85"/>
+  </svg>
+);
+
+const ICON_REPLAY = (
+  <svg viewBox="0 0 16 16" fill="currentColor">
+    <polygon points="4,2 14,8 4,14"/>
+  </svg>
+);
+
+const ICON_STOP = (
+  <svg viewBox="0 0 16 16" fill="currentColor">
+    <rect x="3" y="3" width="10" height="10" rx="1"/>
+  </svg>
+);
+
+function getStatusIcon(action: string | null, isThinking: boolean, isActive: boolean, hasPermissionAlert?: boolean): React.ReactNode {
+  if (hasPermissionAlert) return ICON_PERMISSION;
   if (!isActive) return ICON_ENDED;
   if (isThinking) return ICON_THINKING;
   if (!action) return ICON_SPARKLE;
@@ -102,6 +124,12 @@ const ACTION_LABELS: Record<string, string> = {
   bash: 'Running', glob: 'Searching', grep: 'Searching',
   git: 'Git', persisted: 'Saved', commit: 'Committing',
 };
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
 
 const MODEL_SHORT: Record<string, string> = {
   'claude-opus-4-6': 'Opus 4.6',
@@ -145,9 +173,13 @@ export default function SessionCards() {
   const fileActivity = useGraph(s => s.fileActivity);
   const thinkingSessions = useGraph(s => s.thinkingSessions);
   const focusedSessions = useGraph(s => s.focusedSessions);
-  const setFocusedSessions = useGraph(s => s.setFocusedSessions);
   const addFocusedSession = useGraph(s => s.addFocusedSession);
   const removeFocusedSession = useGraph(s => s.removeFocusedSession);
+  const editConflicts = useGraph(s => s.editConflicts);
+  const permissionAlerts = useGraph(s => s.permissionAlerts);
+  const replayState = useGraph(s => s.replayState);
+  const startReplay = useGraph(s => s.startReplay);
+  const stopReplay = useGraph(s => s.stopReplay);
 
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
 
@@ -212,11 +244,14 @@ export default function SessionCards() {
           const isFocused = focusedSessions.has(session.id);
           const isExpanded = expandedSessions.has(session.id);
           const color = session.color || '#3b82f6';
+          const hasPermission = permissionAlerts.has(session.id);
+          const conflictCount = editConflicts.filter(c => c.sessions.includes(session.id)).length;
+          const isReplaying = replayState?.active && replayState.sessionId === session.id;
 
           return (
             <div
               key={session.id}
-              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''}`}
+              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''} ${hasPermission ? 'session-permission-waiting' : ''}`}
               style={{ '--session-color': color } as React.CSSProperties}
               onMouseEnter={() => handleMouseEnter(session.id)}
               onMouseLeave={() => handleMouseLeave(session.id)}
@@ -225,7 +260,7 @@ export default function SessionCards() {
               {/* Header: status icon + name + close/status */}
               <div className="session-card-header">
                 <span className="session-status-icon" style={{ '--session-color': color } as React.CSSProperties}>
-                  {getStatusIcon(lastAct?.action || null, isThinking, session.isActive)}
+                  {getStatusIcon(lastAct?.action || null, isThinking, session.isActive, hasPermission)}
                 </span>
                 <div className="session-card-title">
                   <span className="session-name">
@@ -269,6 +304,13 @@ export default function SessionCards() {
                 </div>
               )}
 
+              {/* Edit conflict badge */}
+              {conflictCount > 0 && (
+                <div className="session-conflict-badge">
+                  {conflictCount} conflict{conflictCount > 1 ? 's' : ''}
+                </div>
+              )}
+
               {/* Expanded: activity history */}
               {isExpanded && (
                 <div className="session-history-container">
@@ -287,12 +329,37 @@ export default function SessionCards() {
                 </div>
               )}
 
-              {/* Footer: elapsed + permission mode */}
+              {/* Replay timeline bar (when replaying) */}
+              {isReplaying && replayState && (
+                <div className="session-replay-container">
+                  <div className="session-replay-bar">
+                    <div className="session-replay-progress" style={{
+                      width: `${Math.min(100, ((Date.now() - replayState.startedAt) / 10000) * 100)}%`,
+                      background: color,
+                    }} />
+                  </div>
+                </div>
+              )}
+
+              {/* Footer: elapsed + tokens + replay button */}
               <div className="session-card-footer">
                 <span className="session-elapsed">{elapsed(session.startedAt)}</span>
-                {session.permissionMode && (
-                  <span className="session-mode">{session.permissionMode}</span>
+                {session.tokenUsage && (
+                  <span className="session-tokens">
+                    {formatTokens(session.tokenUsage.inputTokens + session.tokenUsage.outputTokens)}
+                    {session.estimatedCost != null && ` · $${session.estimatedCost.toFixed(2)}`}
+                  </span>
                 )}
+                <button
+                  className="session-replay-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isReplaying) { stopReplay(); } else { startReplay(session.id); }
+                  }}
+                  title={isReplaying ? 'Stop replay' : 'Replay session'}
+                >
+                  {isReplaying ? ICON_STOP : ICON_REPLAY}
+                </button>
               </div>
             </div>
           );

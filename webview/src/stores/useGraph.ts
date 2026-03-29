@@ -5,7 +5,7 @@
  */
 
 import { create } from 'zustand';
-import { onExtensionMessage, notifyReady } from '../lib/vscode-bridge';
+import { onExtensionMessage, notifyReady, postToExtension } from '../lib/vscode-bridge';
 
 // ── Types (mirror extension/src/types.ts) ──
 
@@ -64,6 +64,13 @@ export interface SubAgentInfo {
   toolCount: number;
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+}
+
 export interface SessionInfo {
   id: string;
   projectPath: string;
@@ -75,6 +82,49 @@ export interface SessionInfo {
   subAgents: SubAgentInfo[];
   color?: string;
   lastActivity?: number;
+  tokenUsage?: TokenUsage;
+  estimatedCost?: number;
+}
+
+export interface EditConflict {
+  filePath: string;
+  sessions: string[];
+  severity: 'warning' | 'critical';
+  detectedAt: number;
+}
+
+export interface PermissionAlert {
+  sessionId: string;
+  toolName: string;
+  toolUseId: string;
+  filePath?: string;
+  startedAt: number;
+  resolved: boolean;
+}
+
+export interface FileHistoryEntry {
+  sessionId: string;
+  action: string;
+  toolName: string;
+  timestamp: number;
+  editInfo?: { oldString?: string; newString?: string };
+}
+
+export interface ReplayEvent {
+  index: number;
+  action: string;
+  toolName: string;
+  files: string[];
+  timestamp: number;
+  playbackTime: number;
+}
+
+export interface ReplayState {
+  active: boolean;
+  sessionId: string;
+  events: ReplayEvent[];
+  currentEventIndex: number;
+  startedAt: number;
 }
 
 // Session color palette (golden angle HSL for max distinction)
@@ -114,6 +164,13 @@ interface GraphStore {
   tasks: Record<string, any>;
   teams: Record<string, any>;
 
+  // Phase 2
+  editConflicts: EditConflict[];
+  permissionAlerts: Map<string, PermissionAlert>;
+  fileHistoryCache: Map<string, FileHistoryEntry[]>;
+  fileContentCache: Map<string, { content: string; language: string; editRanges?: Array<{ startLine: number; endLine: number; sessionId: string }> }>;
+  replayState: ReplayState | null;
+
   // Config
   projectPath: string;
   hookPort: number;
@@ -134,6 +191,14 @@ interface GraphStore {
   /** @deprecated compat — use focusedSessions Set instead */
   setFocusedSession: (sessionId: string | null) => void;
   setConfig: (config: { projectPath: string; hookPort: number }) => void;
+  // Phase 2 actions
+  setEditConflicts: (conflicts: EditConflict[]) => void;
+  setPermissionAlert: (alert: PermissionAlert) => void;
+  setFileHistory: (filePath: string, entries: FileHistoryEntry[]) => void;
+  setFileContent: (filePath: string, data: { content: string; language: string; editRanges?: Array<{ startLine: number; endLine: number; sessionId: string }> }) => void;
+  startReplay: (sessionId: string) => void;
+  stopReplay: () => void;
+  setReplayData: (data: { sessionId: string; events: ReplayEvent[]; totalDuration: number }) => void;
 }
 
 export const useGraph = create<GraphStore>((set, get) => ({
@@ -154,6 +219,12 @@ export const useGraph = create<GraphStore>((set, get) => ({
   scopeConflicts: {},
   tasks: {},
   teams: {},
+
+  editConflicts: [],
+  permissionAlerts: new Map(),
+  fileHistoryCache: new Map(),
+  fileContentCache: new Map(),
+  replayState: null,
 
   projectPath: '',
   hookPort: 0,
@@ -224,6 +295,8 @@ export const useGraph = create<GraphStore>((set, get) => ({
         permissionMode: session.permissionMode || existing.permissionMode,
         subAgents: session.subAgents.length > 0 ? session.subAgents : existing.subAgents,
         lastActivity: session.lastActivity || existing.lastActivity,
+        tokenUsage: session.tokenUsage || existing.tokenUsage,
+        estimatedCost: session.estimatedCost ?? existing.estimatedCost,
       });
     } else {
       // New session via JSONL (hook may have missed SessionStart)
@@ -315,6 +388,47 @@ export const useGraph = create<GraphStore>((set, get) => ({
   }),
 
   setConfig: (config) => set({ projectPath: config.projectPath, hookPort: config.hookPort }),
+
+  // Phase 2 actions
+  setEditConflicts: (conflicts) => set({ editConflicts: conflicts }),
+
+  setPermissionAlert: (alert) => set(s => {
+    const alerts = new Map(s.permissionAlerts);
+    if (alert.resolved) {
+      alerts.delete(alert.sessionId);
+    } else {
+      alerts.set(alert.sessionId, alert);
+    }
+    return { permissionAlerts: alerts };
+  }),
+
+  setFileHistory: (filePath, entries) => set(s => {
+    const cache = new Map(s.fileHistoryCache);
+    cache.set(filePath, entries);
+    return { fileHistoryCache: cache };
+  }),
+
+  setFileContent: (filePath, data) => set(s => {
+    const cache = new Map(s.fileContentCache);
+    cache.set(filePath, data);
+    return { fileContentCache: cache };
+  }),
+
+  startReplay: (sessionId) => {
+    postToExtension({ type: 'request-replay', sessionId });
+  },
+
+  setReplayData: (data) => set({
+    replayState: {
+      active: true,
+      sessionId: data.sessionId,
+      events: data.events,
+      currentEventIndex: -1,
+      startedAt: Date.now(),
+    },
+  }),
+
+  stopReplay: () => set({ replayState: null }),
 }));
 
 // ── Bridge: listen for Extension messages ──
@@ -345,6 +459,22 @@ export function initBridge(): () => void {
         break;
       case 'config':
         store.setConfig(msg.data);
+        break;
+      // Phase 2
+      case 'edit-conflicts':
+        store.setEditConflicts(msg.data as EditConflict[]);
+        break;
+      case 'permission-alert':
+        store.setPermissionAlert(msg.data as PermissionAlert);
+        break;
+      case 'file-history':
+        store.setFileHistory((msg.data as any).filePath, (msg.data as any).entries);
+        break;
+      case 'file-content':
+        store.setFileContent((msg.data as any).filePath, msg.data as any);
+        break;
+      case 'replay-data':
+        store.setReplayData(msg.data as any);
         break;
     }
   });

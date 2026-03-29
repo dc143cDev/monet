@@ -12,7 +12,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { FileActivity, SessionInfo, SubAgentInfo } from './types';
+import { FileActivity, SessionInfo, SubAgentInfo, TokenUsage, FileHistoryEntry, ReplayEvent, SessionReplayData } from './types';
+import { computeCost } from './pricing';
 
 export type JsonlActivityHandler = (activity: FileActivity) => void;
 export type JsonlSessionHandler = (session: SessionInfo) => void;
@@ -45,6 +46,7 @@ interface SessionMeta {
   startedAt: number;
   lastActivity: number;
   dirty: boolean;  // needs to be sent to WebView
+  tokenUsage: TokenUsage;
 }
 
 export class JsonlWatcher {
@@ -56,6 +58,9 @@ export class JsonlWatcher {
   private sessionMeta = new Map<string, SessionMeta>();
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Per-file activity history (populated from JSONL tool_use blocks) */
+  private fileHistory = new Map<string, FileHistoryEntry[]>();
+  private projectPath = '';
 
   constructor(onActivity: JsonlActivityHandler, onSession?: JsonlSessionHandler) {
     this.onActivity = onActivity;
@@ -65,7 +70,12 @@ export class JsonlWatcher {
     this.flushTimer = setInterval(() => this.flushDirtySessions(), 2000);
   }
 
+  setProjectPath(projectPath: string): void {
+    this.projectPath = projectPath;
+  }
+
   watchProject(projectPath: string): void {
+    this.projectPath = projectPath;
     const encoded = this.encodeProjectPath(projectPath);
     const projectDir = path.join(CLAUDE_DIR, encoded);
 
@@ -269,6 +279,16 @@ export class JsonlWatcher {
         agent.lastActivity = Date.now();
       }
 
+      // Token usage accumulation
+      const usage = msg.message.usage;
+      if (usage) {
+        meta.tokenUsage.inputTokens += (usage.input_tokens || 0);
+        meta.tokenUsage.outputTokens += (usage.output_tokens || 0);
+        meta.tokenUsage.cacheReadTokens += (usage.cache_read_input_tokens || 0);
+        meta.tokenUsage.cacheCreationTokens += (usage.cache_creation_input_tokens || 0);
+        meta.dirty = true;
+      }
+
       meta.lastActivity = Date.now();
     }
 
@@ -304,6 +324,8 @@ export class JsonlWatcher {
             if (input?.path) files.push(String(input.path));
           }
 
+          const eventTimestamp = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
+
           this.onActivity({
             sessionId,
             taskId: sessionId,
@@ -312,9 +334,22 @@ export class JsonlWatcher {
             action,
             files,
             toolInput: this.summarize(toolName, input),
-            timestamp: Date.now(),
+            timestamp: eventTimestamp,
             agentId,
           });
+
+          // Record per-file activity history (for tooltip + replay)
+          const editInfo = (toolName === 'Edit' && input)
+            ? { oldString: String(input.old_string || ''), newString: String(input.new_string || '') }
+            : undefined;
+          for (const f of files) {
+            if (!f) continue;
+            let entries = this.fileHistory.get(f);
+            if (!entries) { entries = []; this.fileHistory.set(f, entries); }
+            entries.push({ sessionId, action, toolName, timestamp: eventTimestamp, editInfo });
+            // Cap at 200 entries per file
+            if (entries.length > 200) entries.splice(0, entries.length - 200);
+          }
         }
       }
     }
@@ -367,15 +402,17 @@ export class JsonlWatcher {
         startedAt: Date.now(),
         lastActivity: Date.now(),
         dirty: true,
+        tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
       });
     }
     return this.sessionMeta.get(sessionId)!;
   }
 
   private metaToSessionInfo(meta: SessionMeta): SessionInfo {
+    const totalTok = meta.tokenUsage.inputTokens + meta.tokenUsage.outputTokens;
     return {
       id: meta.id,
-      projectPath: '',
+      projectPath: this.projectPath,
       startedAt: meta.startedAt,
       isActive: true,
       model: meta.model,
@@ -383,6 +420,8 @@ export class JsonlWatcher {
       permissionMode: meta.permissionMode,
       subAgents: Array.from(meta.subAgents.values()),
       lastActivity: meta.lastActivity,
+      tokenUsage: totalTok > 0 ? { ...meta.tokenUsage } : undefined,
+      estimatedCost: totalTok > 0 ? computeCost(meta.tokenUsage, meta.model) : undefined,
     };
   }
 
@@ -542,6 +581,71 @@ export class JsonlWatcher {
     } catch {}
 
     return primary; // default
+  }
+
+  /** Get per-file activity history (for tooltip) */
+  getFileHistory(filePath: string): FileHistoryEntry[] {
+    return this.fileHistory.get(filePath) || [];
+  }
+
+  /** Build replay data for a session (full JSONL parse) */
+  getReplayData(sessionId: string): SessionReplayData | null {
+    // Find JSONL file
+    const encoded = this.encodeProjectPath(this.projectPath);
+    const candidates = [
+      path.join(CLAUDE_DIR, encoded, `${sessionId}.jsonl`),
+    ];
+    let jsonlPath: string | null = null;
+    for (const c of candidates) {
+      if (fs.existsSync(c)) { jsonlPath = c; break; }
+    }
+    if (!jsonlPath) return null;
+
+    try {
+      const content = fs.readFileSync(jsonlPath, 'utf-8');
+      const lines = content.split('\n').filter(Boolean);
+      const events: ReplayEvent[] = [];
+
+      for (const line of lines) {
+        try {
+          const ev = JSON.parse(line);
+          if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue;
+          const ts = ev.timestamp ? new Date(ev.timestamp).getTime() : 0;
+          for (const block of ev.message.content) {
+            if (block.type !== 'tool_use') continue;
+            const toolName = block.name;
+            const input = block.input || {};
+            const action = TOOL_MAP[toolName];
+            if (!action) continue;
+            const files: string[] = [];
+            if (input.file_path) files.push(String(input.file_path));
+            else if (input.path) files.push(String(input.path));
+            events.push({
+              index: events.length,
+              action,
+              toolName,
+              files,
+              timestamp: ts,
+              playbackTime: 0, // computed below
+            });
+          }
+        } catch { /* skip malformed */ }
+      }
+
+      if (events.length === 0) return null;
+
+      // Map to fixed 10s timeline
+      const TOTAL_MS = 10000;
+      const gap = Math.max(200, TOTAL_MS / events.length);
+      const actualTotal = gap * events.length;
+      for (let i = 0; i < events.length; i++) {
+        events[i].playbackTime = Math.min(TOTAL_MS, i * gap);
+      }
+
+      return { sessionId, events, totalDuration: Math.min(TOTAL_MS, actualTotal) };
+    } catch {
+      return null;
+    }
   }
 
   stop(): void {

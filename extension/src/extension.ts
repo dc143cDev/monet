@@ -15,7 +15,7 @@ import * as os from 'os';
 import { HookServer } from './hook-server';
 import { JsonlWatcher } from './jsonl-watcher';
 import { buildProjectGraph } from './graph-builder';
-import { ExtToWebMessage, WebToExtMessage, FileActivity } from './types';
+import { ExtToWebMessage, WebToExtMessage, FileActivity, EditConflict, PermissionAlert } from './types';
 
 let currentPanel: vscode.WebviewPanel | undefined;
 let hookServer: HookServer | undefined;
@@ -23,6 +23,17 @@ let jsonlWatcher: JsonlWatcher | undefined;
 let fileWatchers: vscode.Disposable[] = [];
 // Module-level: tracks sessions registered with WebView (reset on WebView reload)
 let knownSessions = new Set<string>();
+
+// ── Phase 2: Edit Conflict tracking ──
+// filePath → Map<sessionId, lastEditTimestamp>
+const activeEdits = new Map<string, Map<string, number>>();
+const EDIT_CONFLICT_DECAY_MS = 30_000;
+let conflictCleanupTimer: ReturnType<typeof setInterval> | undefined;
+
+// ── Phase 2: Permission Alert tracking ──
+// toolUseId → PermissionAlert
+const pendingPermissions = new Map<string, PermissionAlert>();
+const PERMISSION_WAIT_MS = 5_000;
 
 export function activate(context: vscode.ExtensionContext) {
   console.log('[Monet] Extension activating...');
@@ -137,12 +148,15 @@ async function startDataSources(sendGraphImmediately = true) {
   const onActivity = (activity: FileActivity) => {
     ensureSession(activity.sessionId);
     postToWebView({ type: 'file-activity', data: activity });
+    // Edit conflict tracking
+    if (activity.action === 'edit' || activity.action === 'write') {
+      trackEditConflict(activity);
+    }
   };
 
   // 1. Start hook server
   hookServer = new HookServer(
     (activity) => {
-      // Hook events include cwd — filter by project
       onActivity(activity);
     },
     (event) => {
@@ -155,8 +169,38 @@ async function startDataSources(sendGraphImmediately = true) {
       } else if (event.type === 'end') {
         postToWebView({ type: 'session-end', data: { sessionId: event.sessionId } });
         jsonlWatcher?.endSession(event.sessionId);
+        // Clean up edit conflicts for ended session
+        cleanupSessionEdits(event.sessionId);
       } else if (event.type === 'thinking') {
         postToWebView({ type: 'thinking', data: { sessionId: event.sessionId } });
+      }
+    },
+    // Permission tracking callback
+    (event) => {
+      if (event.type === 'pre') {
+        const alert: PermissionAlert = {
+          sessionId: event.sessionId,
+          toolName: event.toolName,
+          toolUseId: event.toolUseId,
+          filePath: event.filePath,
+          startedAt: Date.now(),
+          resolved: false,
+        };
+        pendingPermissions.set(event.toolUseId, alert);
+        // After PERMISSION_WAIT_MS, if still pending → notify WebView
+        setTimeout(() => {
+          const p = pendingPermissions.get(event.toolUseId);
+          if (p && !p.resolved) {
+            postToWebView({ type: 'permission-alert', data: p });
+          }
+        }, PERMISSION_WAIT_MS);
+      } else if (event.type === 'post') {
+        const p = pendingPermissions.get(event.toolUseId);
+        if (p) {
+          p.resolved = true;
+          pendingPermissions.delete(event.toolUseId);
+          postToWebView({ type: 'permission-alert', data: p });
+        }
       }
     }
   );
@@ -228,7 +272,120 @@ function handleWebViewMessage(msg: WebToExtMessage, context: vscode.ExtensionCon
         }
       }
       break;
+    case 'request-file-content':
+      handleFileContentRequest(msg.filePath);
+      break;
+    case 'request-file-history':
+      handleFileHistoryRequest(msg.filePath);
+      break;
+    case 'request-replay':
+      handleReplayRequest(msg.sessionId);
+      break;
   }
+}
+
+// ============================================================
+// Phase 2: File content / history / replay handlers
+// ============================================================
+
+function handleFileContentRequest(filePath: string) {
+  const workspacePath = getWorkspacePath();
+  if (!workspacePath || !filePath) return;
+  try {
+    const fullPath = path.join(workspacePath, filePath);
+    const raw = fs.readFileSync(fullPath, 'utf-8');
+    const content = raw.slice(0, 5000); // first 5KB
+    const ext = path.extname(filePath).replace('.', '');
+    // Compute edit ranges from JSONL history
+    const editRanges: Array<{ startLine: number; endLine: number; sessionId: string }> = [];
+    if (jsonlWatcher) {
+      const history = jsonlWatcher.getFileHistory(filePath);
+      for (const entry of history) {
+        if (entry.editInfo?.newString) {
+          const idx = raw.indexOf(entry.editInfo.newString);
+          if (idx >= 0) {
+            const startLine = raw.slice(0, idx).split('\n').length;
+            const endLine = startLine + entry.editInfo.newString.split('\n').length - 1;
+            editRanges.push({ startLine, endLine, sessionId: entry.sessionId });
+          }
+        }
+      }
+    }
+    postToWebView({ type: 'file-content', data: { filePath, content, language: ext, editRanges } });
+  } catch { /* file not found or binary */ }
+}
+
+function handleFileHistoryRequest(filePath: string) {
+  if (!jsonlWatcher || !filePath) return;
+  const entries = jsonlWatcher.getFileHistory(filePath);
+  postToWebView({ type: 'file-history', data: { filePath, entries } });
+}
+
+function handleReplayRequest(sessionId: string) {
+  if (!jsonlWatcher || !sessionId) return;
+  const data = jsonlWatcher.getReplayData(sessionId);
+  if (data) {
+    postToWebView({ type: 'replay-data', data });
+  }
+}
+
+// ============================================================
+// Phase 2: Edit Conflict Detection
+// ============================================================
+
+function trackEditConflict(activity: FileActivity) {
+  const now = Date.now();
+  for (const filePath of activity.files) {
+    if (!filePath) continue;
+    let sessions = activeEdits.get(filePath);
+    if (!sessions) { sessions = new Map(); activeEdits.set(filePath, sessions); }
+    sessions.set(activity.sessionId, now);
+    // Check for conflict
+    if (sessions.size >= 2) {
+      emitConflicts();
+    }
+  }
+  // Start cleanup timer if not running
+  if (!conflictCleanupTimer) {
+    conflictCleanupTimer = setInterval(cleanupStaleEdits, 10_000);
+  }
+}
+
+function cleanupStaleEdits() {
+  const now = Date.now();
+  let changed = false;
+  for (const [filePath, sessions] of activeEdits) {
+    for (const [sid, ts] of sessions) {
+      if (now - ts > EDIT_CONFLICT_DECAY_MS) {
+        sessions.delete(sid);
+        changed = true;
+      }
+    }
+    if (sessions.size === 0) activeEdits.delete(filePath);
+  }
+  if (changed) emitConflicts();
+}
+
+function cleanupSessionEdits(sessionId: string) {
+  for (const [, sessions] of activeEdits) {
+    sessions.delete(sessionId);
+  }
+  emitConflicts();
+}
+
+function emitConflicts() {
+  const conflicts: EditConflict[] = [];
+  for (const [filePath, sessions] of activeEdits) {
+    if (sessions.size >= 2) {
+      conflicts.push({
+        filePath,
+        sessions: Array.from(sessions.keys()),
+        severity: sessions.size >= 3 ? 'critical' : 'warning',
+        detectedAt: Date.now(),
+      });
+    }
+  }
+  postToWebView({ type: 'edit-conflicts', data: conflicts });
 }
 
 // ============================================================
@@ -378,12 +535,10 @@ function autoRegisterHooks(port: number) {
       ? [{ matcher, hooks: httpHook }]
       : [{ hooks: httpHook }];
 
-    // Clean up stale PreToolUse hooks from previous versions (doubles CPU load)
-    const { PreToolUse: _removed, ...cleanedHooks } = existingHooks;
-
     existing.hooks = {
-      ...cleanedHooks,
+      ...existingHooks,
       PostToolUse: hookEntry('.*'),
+      PreToolUse: hookEntry('Bash|Edit|Write'),  // permission-relevant tools only
       SessionStart: [{ hooks: httpHook }],
       SessionEnd: [{ hooks: httpHook }],
     };
