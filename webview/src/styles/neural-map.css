@@ -88,7 +88,7 @@ body {
     rgba(var(--bg-rgb, 9, 9, 11), 0.6) 40%,
     rgba(var(--bg-rgb, 9, 9, 11), 0.85) 100%
   );
-  padding: 40px 0 8px;
+  padding: 56px 0 8px;
   pointer-events: none;
 }
 
@@ -112,7 +112,7 @@ body {
   background: rgba(24, 24, 27, 0.75);
   border: 1px solid rgba(255, 255, 255, 0.04);
   border-radius: 10px;
-  overflow: hidden;
+  overflow: visible;
   font-size: 11px;
   cursor: default;
   transition: background 0.3s ease-out, border-color 0.3s ease-out, box-shadow 0.4s ease-out;

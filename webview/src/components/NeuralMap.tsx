@@ -1,6 +1,5 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { Application, Graphics, Container, Text, BitmapText, BitmapFont, Sprite, RenderTexture } from 'pixi.js';
-import * as d3Force from 'd3-force';
 import { useGraph } from '../stores/useGraph';
 import { postToExtension, openFile } from '../lib/vscode-bridge';
 
@@ -16,6 +15,7 @@ import {
   buildClusterTree, computeRecursiveAnchors, computeClusterGeo,
   createForceHierarchy,
 } from './neural-map/physics';
+import SimulationWorker from '../workers/simulation-worker?worker&inline';
 
 export default function NeuralMap() {
   const graphData = useGraph(s => s.graphData);
@@ -645,8 +645,13 @@ export default function NeuralMap() {
           // Start node drag
           st._draggingNode = hitNode;
           st._dragStarted = false;
-          // Low alpha = only connected nodes react, not the whole graph
-          if (st.simulation) st.simulation.alphaTarget(0.05).restart();
+          // Send drag-start to Worker (or local simulation)
+          const dragIdx = st._nodeIndex?.get(hitNode.id);
+          if (st._simWorker && dragIdx != null) {
+            st._simWorker.postMessage({ type: 'drag-start', nodeIndex: dragIdx, x: hitNode.x, y: hitNode.y });
+          } else if (st.simulation) {
+            st.simulation.alphaTarget(0.05).restart();
+          }
           hitNode.fx = hitNode.x;
           hitNode.fy = hitNode.y;
         } else {
@@ -663,11 +668,22 @@ export default function NeuralMap() {
         const my = e.clientY - cRect.top;
 
         if (st._draggingNode) {
-          // Drag node
           st._dragStarted = true;
           const worldPos = world.toLocal({ x: mx, y: my });
+          // Update local position immediately (no lag)
+          st._draggingNode.x = worldPos.x;
+          st._draggingNode.y = worldPos.y;
           st._draggingNode.fx = worldPos.x;
           st._draggingNode.fy = worldPos.y;
+          // Send to Worker
+          const dragIdx = st._nodeIndex?.get(st._draggingNode.id);
+          if (st._simWorker && dragIdx != null) {
+            st._simWorker.postMessage({ type: 'drag-move', nodeIndex: dragIdx, x: worldPos.x, y: worldPos.y });
+          }
+          // Update sprite position immediately
+          const dragSprite = st.nodeSprites?.get(st._draggingNode.id);
+          if (dragSprite) dragSprite.container.position.set(worldPos.x, worldPos.y);
+          st._linksDirty = true;
           return;
         }
 
@@ -702,7 +718,12 @@ export default function NeuralMap() {
 
       const handlePointerUp = () => {
         if (st._draggingNode) {
-          if (st.simulation) st.simulation.alphaTarget(0);
+          const dragIdx = st._nodeIndex?.get(st._draggingNode.id);
+          if (st._simWorker && dragIdx != null) {
+            st._simWorker.postMessage({ type: 'drag-end', nodeIndex: dragIdx });
+          } else if (st.simulation) {
+            st.simulation.alphaTarget(0);
+          }
           if (!st._dragStarted) {
             // It was a click, not a drag
             const node = st._draggingNode;
@@ -787,9 +808,8 @@ export default function NeuralMap() {
           st._entranceProgress = Math.min(1, st._entranceProgress + 0.016); // ~60 frames ≈ 1s
           const t = 1 - Math.pow(1 - st._entranceProgress, 3); // ease-out cubic
 
-          // Simulation-driven entrance: tick the simulation each frame so physics
-          // rules (hierarchy, containment, repulsion) shape the layout from the start
-          if (st.simulation) {
+          // Worker sends positions via onmessage — or fallback ticks locally
+          if (st.simulation && !st._simWorker) {
             st.simulation.tick();
           }
 
@@ -806,7 +826,7 @@ export default function NeuralMap() {
           }
         }
 
-        const simActive = st.simulation && st.simulation.alpha() > 0.001;
+        const simActive = st._simWorker ? st._linksDirty : (st.simulation && st.simulation.alpha() > 0.001);
         const hasTrails = workerTrails.current.size > 0;
         const hasEffects = activeNodes.current.size > 0 || ripples.current.length > 0 || travelingParticles.current.length > 0 || hasTrails;
 
@@ -905,6 +925,7 @@ export default function NeuralMap() {
       st.destroyed = true;
       if (st._visibilityHandler) document.removeEventListener('visibilitychange', st._visibilityHandler);
       if (st._ro) st._ro.disconnect();
+      if (st._simWorker) { st._simWorker.terminate(); st._simWorker = null; }
       if (st.simulation) st.simulation.stop();
       // Destroy shared textures before app (they belong to the renderer)
       if (st.sharedTextures) {
@@ -940,16 +961,24 @@ export default function NeuralMap() {
     st.nodes = graphInput.nodes;
     st.links = graphInput.links;
 
-    if (st.simulation) st.simulation.stop();
+    // Kill previous worker
+    if (st._simWorker) {
+      st._simWorker.terminate();
+      st._simWorker = null;
+    }
+    if (st.simulation) {
+      st.simulation.stop();
+      st.simulation = null;
+    }
 
     const graphRadius = Math.min(st.width, st.height) * 0.3;
 
-    // ── Build recursive cluster tree ──
+    // Build cluster tree on main thread (needed for dirGroups + rendering)
     const clusterTree = buildClusterTree(st.nodes);
     st.clusterTree = clusterTree;
     computeRecursiveAnchors(clusterTree.root, 0, 0, graphRadius);
 
-    // Populate dirGroups from cluster tree (for boundary drawing + labels)
+    // Populate dirGroups for cluster boundary drawing
     const clusterGroups = {};
     (function populateGroups(cluster) {
       if (cluster.allNodes.length >= 2) {
@@ -959,29 +988,11 @@ export default function NeuralMap() {
     })(clusterTree.root);
     dirGroups.current = clusterGroups;
 
-    // Pre-position nodes near their cluster anchor
-    for (const n of st.nodes) {
-      if (n.x != null && n.y != null) continue;
-      const cluster = clusterTree.nodeMap.get(n.id);
-      if (cluster) {
-        n.x = cluster.anchorX + (Math.random() - 0.5) * 30;
-        n.y = cluster.anchorY + (Math.random() - 0.5) * 30;
-      } else {
-        n.x = (Math.random() - 0.5) * graphRadius;
-        n.y = (Math.random() - 0.5) * graphRadius;
-      }
-    }
-
-    const forceHierarchy = createForceHierarchy(st.nodes, clusterTree);
-
-    // Cache import edge count
+    // Cache import edge count + adjacency (needed for rendering)
     st.importEdgeCount = st.links.filter(l => l._type === 'import').length;
-
-    // Build adjacency map for hover highlighting (import links only — matches visible edges)
     const adj = {};
     const showDirEdges = st.importEdgeCount === 0;
     for (const l of st.links) {
-      // Only include links that are actually rendered
       if (l._type === 'directory' && !showDirEdges) continue;
       if (l._type === 'import' && showDirEdges) continue;
       const sid = typeof l.source === 'object' ? l.source.id : l.source;
@@ -992,93 +1003,98 @@ export default function NeuralMap() {
       adj[tid].add(sid);
     }
     st.adjacency = adj;
-
-    // Links are drawn via Graphics dirty-flag (drawLinks), not Sprites
-
     st._clustersDirty = true;
 
-    // Hub threshold: nodes with inDegree >= 4 act as gravitational centers
-    const HUB_THRESHOLD = 4;
+    // Build node index for fast Worker position updates
+    const nodeIndex = new Map();
+    st.nodes.forEach((n, i) => nodeIndex.set(n.id, i));
+    st._nodeIndex = nodeIndex;
 
+    // ── Launch simulation Worker (off main thread) ──
+    try {
+      const worker = new SimulationWorker();
+      st._simWorker = worker;
+      console.log('[Monet] Simulation Worker created — physics running off main thread');
+
+      const workerNodes = st.nodes.map(n => ({
+        id: n.id, name: n.name, dir: n.dir, ext: n.ext,
+        size: n.size, type: n.type, inDegree: n.inDegree,
+        x: n.x, y: n.y, vx: 0, vy: 0,
+      }));
+      const workerLinks = st.links.map(l => ({
+        source: typeof l.source === 'object' ? l.source.id : l.source,
+        target: typeof l.target === 'object' ? l.target.id : l.target,
+        _type: l._type,
+      }));
+
+      worker.postMessage({ type: 'init', nodes: workerNodes, links: workerLinks, graphRadius });
+
+      worker.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === 'positions' && msg.buffer) {
+          const positions = new Float64Array(msg.buffer);
+          const draggingId = st._draggingNode?.id;
+          for (let i = 0; i < st.nodes.length && i * 2 + 1 < positions.length; i++) {
+            // Skip dragged node — main thread controls its position directly
+            if (st.nodes[i].id === draggingId) continue;
+            st.nodes[i].x = positions[i * 2];
+            st.nodes[i].y = positions[i * 2 + 1];
+          }
+          for (const [, sprite] of st.nodeSprites) {
+            if (sprite.node.id === draggingId) continue;
+            sprite.container.position.set(sprite.node.x, sprite.node.y);
+          }
+          st._linksDirty = true;
+          st._clustersDirty = true;
+        } else if (msg.type === 'ready') {
+          console.log(`[Monet] Worker ready — ${msg.nodeCount} nodes simulated off main thread`);
+          zoomToFit(st);
+          st._entranceProgress = 0;
+          st._entranceActive = true;
+          st._clustersDirty = true;
+          st._linksDirty = true;
+          for (const [, sprite] of st.nodeSprites) {
+            sprite.container.alpha = 0;
+          }
+        }
+      };
+    } catch (err) {
+      // Fallback: main-thread simulation (same logic, no Worker)
+      console.warn('[Monet] Worker failed, using main-thread fallback:', err);
+      fallbackMainThreadSimulation(st, graphInput, clusterTree, graphRadius);
+    }
+  }, [graphInput]);
+
+  // Main-thread fallback (when Worker unavailable)
+  async function fallbackMainThreadSimulation(st, graphInput, clusterTree, graphRadius) {
+    const d3Force = await import('d3-force');
+    const forceHierarchy = createForceHierarchy(st.nodes, clusterTree);
+    const HUB_THRESHOLD = 4;
     st.simulation = d3Force.forceSimulation(st.nodes)
       .force('charge', d3Force.forceManyBody()
         .strength(st.nodes.length > 2000 ? -40 : -80)
         .distanceMax(st.nodes.length > 2000 ? 120 : st.nodes.length > 500 ? 200 : 300))
       .force('link', d3Force.forceLink(st.links).id(d => d.id)
-        .distance(l => {
-          if (l._type === 'directory') return 25;
-          // Hub gravity: links to hub nodes are shorter → satellites cluster around the sun
-          const targetDeg = l.target?.inDegree || l.target?.inDegree === 0 ? l.target.inDegree : 0;
-          if (targetDeg >= HUB_THRESHOLD) {
-            return Math.max(30, 80 - targetDeg * 5); // 80 → 30 as inDegree grows
-          }
-          return 80;
-        })
-        .strength(l => {
-          if (l._type === 'directory') return 0.5;
-          // Hub gravity: stronger bonds to hub nodes
-          const targetDeg = l.target?.inDegree || 0;
-          if (targetDeg >= HUB_THRESHOLD) {
-            return Math.min(0.4, 0.1 + targetDeg * 0.03); // 0.1 → 0.4
-          }
-          return 0.1;
-        }))
-      .force('collision', d3Force.forceCollide()
-        .radius(n => {
-          const textW = (n.name || '').length * 3.5 + 10;
-          const nodeR = getNodeRadius(n);
-          return Math.max(nodeR + 12, textW / 2 + 8);
-        })
-        .strength(1.0).iterations(st.nodes.length > 2000 ? 1 : st.nodes.length > 500 ? 2 : 3))
+        .distance(l => { if (l._type === 'directory') return 25; const deg = l.target?.inDegree || 0; return deg >= HUB_THRESHOLD ? Math.max(30, 80 - deg * 5) : 80; })
+        .strength(l => { if (l._type === 'directory') return 0.5; const deg = l.target?.inDegree || 0; return deg >= HUB_THRESHOLD ? Math.min(0.4, 0.1 + deg * 0.03) : 0.1; }))
+      .force('collision', d3Force.forceCollide().radius(n => Math.max(getNodeRadius(n) + 12, (n.name || '').length * 1.75 + 13)).strength(1.0).iterations(2))
       .force('hierarchy', forceHierarchy)
       .force('radial', d3Force.forceRadial(graphRadius, 0, 0).strength(0.05))
       .force('center', d3Force.forceCenter(0, 0).strength(0.02))
-      .alphaDecay(0.03)
-      .velocityDecay(0.4)
-      .stop(); // Don't auto-run — we'll tick manually below
-
-    // Run a short synchronous warm-up to get rough positions for zoom-to-fit
-    const warmupTicks = Math.max(40, Math.min(80, 100 - Math.floor(st.nodes.length / 50)));
-    for (let i = 0; i < warmupTicks; i++) {
-      st.simulation.tick();
-    }
-
-    // Compute zoom-to-fit from warm-up positions (camera ready before animation)
+      .alphaDecay(0.015).velocityDecay(0.4).stop();
+    for (let i = 0; i < 80; i++) st.simulation.tick();
     zoomToFit(st);
-
-    // Reset positions near cluster anchors (tight start for physics-driven entrance)
     for (const n of st.nodes) {
-      const cluster = clusterTree.nodeMap.get(n.id);
-      if (cluster) {
-        n.x = cluster.anchorX + (Math.random() - 0.5) * 15;
-        n.y = cluster.anchorY + (Math.random() - 0.5) * 15;
-      } else {
-        n.x = (Math.random() - 0.5) * 20;
-        n.y = (Math.random() - 0.5) * 20;
-      }
-      n.vx = 0;
-      n.vy = 0;
+      const c = clusterTree.nodeMap.get(n.id);
+      n.x = c ? c.anchorX + (Math.random() - 0.5) * 15 : (Math.random() - 0.5) * 20;
+      n.y = c ? c.anchorY + (Math.random() - 0.5) * 15 : (Math.random() - 0.5) * 20;
+      n.vx = 0; n.vy = 0;
     }
+    for (const [, sprite] of st.nodeSprites) { sprite.container.position.set(sprite.node.x, sprite.node.y); sprite.container.alpha = 0; }
+    st._entranceProgress = 0; st._entranceActive = true; st._clustersDirty = true; st._linksDirty = true;
+    st.simulation.alpha(1).alphaTarget(0).restart();
+  }
 
-    // Position sprites at starting positions, invisible
-    for (const [, sprite] of st.nodeSprites) {
-      sprite.container.position.set(sprite.node.x, sprite.node.y);
-      sprite.container.alpha = 0;
-    }
-
-    // Start entrance animation — simulation runs LIVE with physics rules
-    st._entranceProgress = 0;
-    st._entranceActive = true;
-    st._clustersDirty = true;
-    st._linksDirty = true;
-
-    // Restart simulation with full alpha — forces drive the entrance animation
-    st.simulation
-      .alpha(1)
-      .alphaTarget(0)
-      .alphaDecay(0.015)
-      .restart();
-  }, [graphInput]);
 
   // ── Loading state ──
   if (!graphData || !graphInput) {
