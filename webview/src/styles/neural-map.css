@@ -82,13 +82,23 @@ body {
   left: 0;
   right: 0;
   z-index: 50;
+  padding: 80px 0 8px;
+  pointer-events: none;
+  overflow: visible;
+}
+/* Gradient as pseudo-element so it doesn't clip child overflow */
+.session-cards-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   background: linear-gradient(
     to bottom,
     transparent 0%,
-    rgba(var(--bg-rgb, 9, 9, 11), 0.6) 40%,
-    rgba(var(--bg-rgb, 9, 9, 11), 0.85) 100%
+    transparent 30%,
+    rgba(var(--bg-rgb, 9, 9, 11), 0.4) 60%,
+    rgba(var(--bg-rgb, 9, 9, 11), 0.75) 100%
   );
-  padding: 56px 0 8px;
   pointer-events: none;
 }
 
@@ -98,7 +108,7 @@ body {
   gap: 8px;
   overflow-x: auto;
   overflow-y: visible;
-  padding: 0 8px 4px;
+  padding: 48px 8px 4px;
   pointer-events: auto;
   scrollbar-width: none;
 }
@@ -515,18 +525,11 @@ body {
 
 /* ── Phase 2: Permission Alert ── */
 @keyframes permission-pulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.15); opacity: 0.7; }
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.15); }
 }
 .session-card.session-permission-waiting .session-status-icon {
   animation: permission-pulse 1.2s ease-in-out infinite;
-  background: color-mix(in srgb, #f59e0b 25%, transparent);
-  color: #f59e0b;
-}
-.session-card.session-permission-waiting {
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, #f59e0b 20%, transparent),
-    0 0 24px color-mix(in srgb, #f59e0b 25%, transparent) !important;
 }
 
 /* ── Phase 2: Replay ── */
@@ -621,4 +624,29 @@ body {
   bottom: 0;
   width: 2px;
   border-radius: 1px;
+}
+
+/* Right-side session history panel */
+.node-tooltip-history-panel {
+  background: rgba(18, 18, 22, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 8px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  padding: 6px 8px;
+  min-width: 140px;
+  max-width: 200px;
+  max-height: 200px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  font-size: 10px;
+}
+.node-tooltip-history-panel::-webkit-scrollbar { display: none; }
+.node-tooltip-history-title {
+  color: var(--text-muted, #52525b);
+  font-size: 9px;
+  font-family: var(--font-mono, monospace);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
 }

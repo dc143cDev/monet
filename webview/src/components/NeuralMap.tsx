@@ -149,11 +149,19 @@ export default function NeuralMap() {
     if (!replayState?.active) return;
     const st = stateRef.current;
     const { events, startedAt, sessionId } = replayState;
+    if (!events || events.length === 0) return;
     let raf: number;
     let lastIdx = -1;
 
     const wcm = workerColorMap.current;
     const color = wcm.get(sessionId) || '#60a5fa';
+
+    // Clear all existing animations for a clean timelapse
+    activeNodes.current.clear();
+    ripples.current.length = 0;
+    travelingParticles.current.length = 0;
+    workerTrails.current.delete(sessionId);
+    workerLastFile.current.delete(sessionId);
 
     function tick() {
       const elapsed = Date.now() - startedAt;
@@ -168,9 +176,8 @@ export default function NeuralMap() {
           lastIdx = i;
           // Trigger visual effects for each file
           for (const f of ev.files) {
-            const nodeId = f.replace(/^\/+/, '');
-            if (!st.nodeSprites?.has(nodeId)) continue;
-            activeNodes.current.set(nodeId, {
+            if (!f || !st.nodeSprites?.has(f)) continue;
+            activeNodes.current.set(f, {
               color,
               intensity: ev.action === 'edit' || ev.action === 'write' ? 1.0 : 0.6,
               timestamp: Date.now(),
@@ -179,18 +186,26 @@ export default function NeuralMap() {
               taskName: 'Replay',
               action: ev.action,
               rivalSeverity: null,
-              _isReplay: true,
             });
-            ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
+            ripples.current.push({ nodeId: f, color, startTime: Date.now(), maxRadius: 20 });
           }
-          // Traveling particle between consecutive events
-          if (ev.index > 0 && events[ev.index - 1]?.files[0] && ev.files[0]) {
-            const fromId = events[ev.index - 1].files[0].replace(/^\/+/, '');
-            const toId = ev.files[0].replace(/^\/+/, '');
-            if (fromId !== toId && st.nodeSprites?.has(fromId) && st.nodeSprites?.has(toId)) {
+          // Traveling particle + trail
+          const primaryFile = ev.files[0];
+          if (primaryFile) {
+            const lastFile = workerLastFile.current.get(sessionId);
+            if (lastFile && lastFile !== primaryFile && st.nodeSprites?.has(lastFile) && st.nodeSprites?.has(primaryFile)) {
               travelingParticles.current.push({
-                fromId, toId, color, startTime: Date.now(), duration: 600,
+                fromId: lastFile, toId: primaryFile, color, startTime: Date.now(), duration: 500,
               });
+            }
+            workerLastFile.current.set(sessionId, primaryFile);
+            // Trail
+            let trail = workerTrails.current.get(sessionId);
+            if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
+            const lastEntry = trail[trail.length - 1];
+            if (!lastEntry || lastEntry.nodeId !== primaryFile) {
+              trail.push({ nodeId: primaryFile, addedAt: Date.now() });
+              if (trail.length > 30) trail.splice(0, trail.length - 30);
             }
           }
         } else break;
@@ -1203,102 +1218,104 @@ export default function NeuralMap() {
         const fhData = fileHistoryCache.get(tooltip.node.id);
         const actionLabels = { read: 'read', edit: 'edited', write: 'wrote', glob: 'scanned', grep: 'searched', persisted: 'saved', commit: 'committed' };
 
+        // Collect all session activities (JSONL or live fallback)
+        const historyEntries = fhData && fhData.length > 0 ? fhData.slice(-12).reverse() : null;
+        const liveActs = !historyEntries ? (() => {
+          const acts = [];
+          const seen = new Set();
+          for (let i = fileActivity.length - 1; i >= 0 && acts.length < 8; i--) {
+            const a = fileActivity[i];
+            if (a.files?.includes(tooltip.node.id) && !seen.has(`${a.sessionId}_${a.action}`)) {
+              seen.add(`${a.sessionId}_${a.action}`);
+              acts.push(a);
+            }
+          }
+          return acts.length > 0 ? acts : null;
+        })() : null;
+        const hasHistory = historyEntries || liveActs;
+
         return (
-          <div className="node-tooltip-card" style={{
+          <div className="node-tooltip-wrapper" style={{
             position: 'absolute',
             left: tooltip.x,
             top: tooltip.y,
             pointerEvents: 'none',
             zIndex: 100,
-            '--session-color': sessionColor,
-          } as React.CSSProperties}>
-            {/* Header */}
-            <div className="node-tooltip-header">
-              <span className="node-tooltip-dot" style={{ color: nodeColor }}>{'\u25cf'}</span>
-              <span className="node-tooltip-name">{tooltip.node.name}</span>
-              <span className="node-tooltip-ext">{tooltip.node.ext}</span>
-            </div>
-
-            {/* Path */}
-            <div className="node-tooltip-path">{tooltip.node.dir || '(root)'}</div>
-
-            {/* Meta row */}
-            <div className="node-tooltip-meta">
-              <span>{tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}</span>
-              {tooltip.node.lineCount > 0 && (
-                <span>{'\u00b7'} {tooltip.node.lineCount.toLocaleString()} lines</span>
-              )}
-              {tooltip.node.gitStatus && tooltip.node.gitStatus !== 'clean' && (
-                <span style={{
-                  color: tooltip.node.gitStatus === 'modified' ? '#f59e0b'
-                       : tooltip.node.gitStatus === 'staged' ? '#4ade80' : '#71717a'
-                }}>
-                  {'\u00b7'} {tooltip.node.gitStatus}
-                </span>
-              )}
-            </div>
-
-            {/* File content preview with edit highlights */}
-            {fcData && (
-              <div className="node-tooltip-preview">
-                {fcData.content.split('\n').slice(0, 15).map((line, i) => {
-                  const lineNum = i + 1;
-                  const isEdited = fcData.editRanges?.some(r => lineNum >= r.startLine && lineNum <= r.endLine);
-                  return (
-                    <div key={i} className={`tooltip-preview-line ${isEdited ? 'tooltip-line-edited' : ''}`}>
-                      <span className="tooltip-line-num">{lineNum}</span>
-                      <span className="tooltip-line-code">{line || ' '}</span>
-                      {isEdited && <span className="tooltip-line-bar" style={{ background: sessionColor }} />}
-                    </div>
-                  );
-                })}
+            display: 'flex',
+            gap: '6px',
+            alignItems: 'flex-start',
+          }}>
+            {/* Main tooltip card */}
+            <div className="node-tooltip-card" style={{
+              '--session-color': sessionColor,
+            } as React.CSSProperties}>
+              <div className="node-tooltip-header">
+                <span className="node-tooltip-dot" style={{ color: nodeColor }}>{'\u25cf'}</span>
+                <span className="node-tooltip-name">{tooltip.node.name}</span>
+                <span className="node-tooltip-ext">{tooltip.node.ext}</span>
               </div>
-            )}
-
-            {/* JSONL-sourced activity history */}
-            {fhData && fhData.length > 0 && (
-              <div className="node-tooltip-sessions">
-                {fhData.slice(-8).reverse().map((entry, i) => {
-                  const c = workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
-                  return (
-                    <div key={i} className="node-tooltip-session-row">
-                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
-                      <span className="node-tooltip-session-name">{entry.sessionId.slice(0, 8)}</span>
-                      <span className="node-tooltip-session-action">{actionLabels[entry.action] || entry.action}</span>
-                    </div>
-                  );
-                })}
+              <div className="node-tooltip-path">{tooltip.node.dir || '(root)'}</div>
+              <div className="node-tooltip-meta">
+                <span>{tooltip.node.size ? `${(tooltip.node.size / 1024).toFixed(1)} KB` : '\u2014'}</span>
+                {tooltip.node.lineCount > 0 && (
+                  <span>{'\u00b7'} {tooltip.node.lineCount.toLocaleString()} lines</span>
+                )}
+                {tooltip.node.gitStatus && tooltip.node.gitStatus !== 'clean' && (
+                  <span style={{
+                    color: tooltip.node.gitStatus === 'modified' ? '#f59e0b'
+                         : tooltip.node.gitStatus === 'staged' ? '#4ade80' : '#71717a'
+                  }}>
+                    {'\u00b7'} {tooltip.node.gitStatus}
+                  </span>
+                )}
               </div>
-            )}
-
-            {/* Fallback: live activity data if no JSONL history yet */}
-            {(!fhData || fhData.length === 0) && (() => {
-              const recentActs = [];
-              const seen = new Set();
-              for (let i = fileActivity.length - 1; i >= 0 && recentActs.length < 5; i--) {
-                const a = fileActivity[i];
-                if (a.files?.includes(tooltip.node.id) && !seen.has(a.sessionId)) {
-                  seen.add(a.sessionId);
-                  recentActs.push(a);
-                }
-              }
-              if (recentActs.length === 0) return null;
-              return (
-                <div className="node-tooltip-sessions">
-                  {recentActs.map((act, i) => {
-                    const wcm = workerColorMap.current;
-                    const c = wcm?.get(act.taskId || act.sessionId) || act.color || '#60a5fa';
+              {/* File content preview */}
+              {fcData && (
+                <div className="node-tooltip-preview">
+                  {fcData.content.split('\n').slice(0, 18).map((line, i) => {
+                    const lineNum = i + 1;
+                    const isEdited = fcData.editRanges?.some(r => lineNum >= r.startLine && lineNum <= r.endLine);
                     return (
-                      <div key={i} className="node-tooltip-session-row">
-                        <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
-                        <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
-                        <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
+                      <div key={i} className={`tooltip-preview-line ${isEdited ? 'tooltip-line-edited' : ''}`}>
+                        <span className="tooltip-line-num">{lineNum}</span>
+                        <span className="tooltip-line-code">{line || ' '}</span>
+                        {isEdited && <span className="tooltip-line-bar" style={{ background: sessionColor }} />}
                       </div>
                     );
                   })}
                 </div>
-              );
-            })()}
+              )}
+            </div>
+
+            {/* Right panel: session activity history */}
+            {hasHistory && (
+              <div className="node-tooltip-history-panel">
+                <div className="node-tooltip-history-title">Activity</div>
+                {historyEntries && historyEntries.map((entry, i) => {
+                  const c = workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
+                  const sess = sessions.get(entry.sessionId);
+                  const name = sess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || entry.sessionId.slice(0, 8);
+                  return (
+                    <div key={i} className="node-tooltip-session-row">
+                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
+                      <span className="node-tooltip-session-name">{name}</span>
+                      <span className="node-tooltip-session-action">{actionLabels[entry.action] || entry.action}</span>
+                    </div>
+                  );
+                })}
+                {liveActs && liveActs.map((act, i) => {
+                  const wcm = workerColorMap.current;
+                  const c = wcm?.get(act.taskId || act.sessionId) || act.color || '#60a5fa';
+                  return (
+                    <div key={i} className="node-tooltip-session-row">
+                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
+                      <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
+                      <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
       })()}
@@ -1648,7 +1665,7 @@ function updateHoverState(st) {
       }
     }
 
-    // Dim edges during session focus
+    // Dim edges during session focus; clusters redrawn per-cluster in updateFrame
     if (st.linkGfx) {
       const targetLinkAlpha = 0.05;
       const edgeDiff = targetLinkAlpha - st.linkGfx.alpha;
@@ -1657,6 +1674,7 @@ function updateHoverState(st) {
         needsMore = true;
       }
     }
+    st._clustersDirty = true; // redraw clusters with per-cluster alpha
   } else {
     // No session focus — node hover dimming or restore to normal
     for (const [id, sprite] of st.nodeSprites) {
@@ -1680,16 +1698,18 @@ function updateHoverState(st) {
       }
     }
 
-    // Restore edge alpha when no focus and no hover
-    if (!hId && st.linkGfx) {
-      const edgeDiff = 1.0 - st.linkGfx.alpha;
-      if (Math.abs(edgeDiff) > 0.005) {
-        st.linkGfx.alpha += edgeDiff * 0.04;
-        needsMore = true;
-      } else {
-        st.linkGfx.alpha = 1.0;
+    // Restore edge + cluster alpha when no focus and no hover
+    if (!hId) {
+      if (st.linkGfx) {
+        const edgeDiff = 1.0 - st.linkGfx.alpha;
+        if (Math.abs(edgeDiff) > 0.005) {
+          st.linkGfx.alpha += edgeDiff * 0.04;
+          needsMore = true;
+        } else { st.linkGfx.alpha = 1.0; }
       }
     }
+    // Clusters redrawn with per-cluster alpha in updateFrame
+    st._clustersDirty = true;
   }
 
   // Highlight cluster labels: hovered node's cluster stays bright, others dim
@@ -2090,11 +2110,35 @@ function updateFrame(st) {
 
   // ── Links are Sprite-based — positions updated via updateLinkPositions() in ticker ──
 
-  // ── Draw cluster boundaries — recursive depth-aware (single pass) ──
+  // ── Draw cluster boundaries — recursive depth-aware, hover-aware ──
   const clusterGfx = st.clusterGfx;
   if (clusterGfx && st._clustersDirty) {
     st._clustersDirty = false;
     clusterGfx.clear();
+    clusterGfx.alpha = 1.0; // always 1.0 — per-cluster alpha handled below
+
+    // Collect active directories: hovered node + all active session nodes
+    const activeDirs = new Set<string>();
+    const hoveredDir = hId ? st.nodeSprites.get(hId)?.node?.dir : null;
+    if (hoveredDir) {
+      activeDirs.add(hoveredDir);
+      // Add parent dirs
+      const parts = hoveredDir.split('/');
+      for (let i = 1; i < parts.length; i++) activeDirs.add(parts.slice(0, i).join('/'));
+    }
+    // Add dirs from active nodes (session activity)
+    if (activeMap) {
+      for (const [nodeId] of activeMap) {
+        const sprite = st.nodeSprites.get(nodeId);
+        if (sprite?.node?.dir) {
+          activeDirs.add(sprite.node.dir);
+          const parts = sprite.node.dir.split('/');
+          for (let i = 1; i < parts.length; i++) activeDirs.add(parts.slice(0, i).join('/'));
+        }
+      }
+    }
+    const isHoverOrFocus = !!hId || (storeState.focusedSessions?.size > 0);
+
     for (const [dir, group] of Object.entries(dirGroupMap)) {
       if (group.nodes.length < 2) continue;
       let cx = 0, cy = 0, count = 0;
@@ -2115,14 +2159,24 @@ function updateFrame(st) {
       const r = maxDist + padding;
 
       const clusterColor = cssColorToHex(ensureContrast(getDominantColor(group.nodes)));
-      // Same screen-space sweet spot as labels: visible when cluster is the right size
       const screenRadius = r * scale;
-      const fadeIn = smoothstep(15, 40, screenRadius);          // circles appear earlier than labels
-      const fadeOut = 1 - smoothstep(400, 600, screenRadius);   // fade a bit later than labels
+      const fadeIn = smoothstep(15, 40, screenRadius);
+      const fadeOut = 1 - smoothstep(400, 600, screenRadius);
       const ringVis = fadeIn * fadeOut;
       const baseAlpha = isDarkTheme() ? 0.50 : 0.42;
-      const clusterAlpha = baseAlpha * ringVis * ringVis;       // squared for clean separation
-      if (clusterAlpha < 0.005) continue;                       // skip drawing invisible circles
+      let clusterAlpha = baseAlpha * ringVis * ringVis;
+
+      // Hover/focus: keep active clusters visible, dim the rest
+      if (isHoverOrFocus) {
+        const isActiveCluster = activeDirs.has(dir) || activeDirs.has('_root');
+        if (isActiveCluster) {
+          clusterAlpha *= 1.2;
+        } else {
+          clusterAlpha *= 0.06;
+        }
+      }
+
+      if (clusterAlpha < 0.003) continue;
       const lineWidth = Math.max(0.5, 1.5 * ringVis) / scale;
       const dashLen = (4 + (depth || 0) * 0.5) / scale;
       drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
@@ -2157,15 +2211,17 @@ function updateFrame(st) {
         }
       }
       const ringRadius = maxDist2 + 20;
-      // Scale: base from ring size, clamped, with depth influence
-      // Label scale: clamped to never exceed cluster ring diameter
-      // ringRadius is in world units; label fontSize 48 at scale 1.0 ≈ 48px world
-      // Target: label width ≈ 60-70% of ring diameter
-      const maxLabelWorldWidth = ringRadius * 1.2; // label shouldn't exceed ring diameter
+      // Label scale: proportional to cluster ring radius
+      // Text fontSize = 64 (high-res), then scaled down to world units
+      // Target: label fits within ~80% of ring diameter
+      const LABEL_FONT_SIZE = 64;
+      const targetWorldSize = Math.max(8, ringRadius * 0.12); // label height in world units
+      const lblScale = targetWorldSize / LABEL_FONT_SIZE;
+      // Clamp: never wider than ring diameter
       const charCount = Math.max(1, (labelText || '').length);
-      const charWidth = 24; // approx world-px per char at scale 1.0 (fontSize 48, scale 42/48)
-      const naturalWidth = charCount * charWidth;
-      const lblScale = Math.min((42 / 48) * Math.max(0.4, Math.min(6.0, ringRadius * 0.05)), maxLabelWorldWidth / naturalWidth);
+      const estWidth = charCount * LABEL_FONT_SIZE * 0.55 * lblScale; // ~0.55 char width ratio
+      const maxWidth = ringRadius * 1.6;
+      const finalLblScale = estWidth > maxWidth ? lblScale * (maxWidth / estWidth) : lblScale;
 
       // Screen-space sweet spot with sharp cutoffs:
       // Too small → completely invisible (no hint until cluster is big enough)
@@ -2186,20 +2242,25 @@ function updateFrame(st) {
 
       let lbl = st.clusterLabels.get(dir);
       if (!lbl) {
-        lbl = new BitmapText({
+        lbl = new Text({
           text: labelText,
-          style: { fontFamily: 'NodeLabel', fontSize: 48 },
+          style: {
+            fontFamily: 'Inter, system-ui, sans-serif',
+            fontSize: LABEL_FONT_SIZE,
+            fill: cssColorToHex(clusterFill),
+            fontWeight: '600',
+          },
+          resolution: 2, // crisp at high zoom
         });
-        lbl.tint = cssColorToHex(clusterFill);
-        lbl.scale.set(lblScale);
+        lbl.scale.set(finalLblScale);
         lbl.anchor.set(0.5, 0.5);
         lbl._dir = dir;
         lbl._depth = depth;
         st.clusterLabelContainer.addChild(lbl);
         st.clusterLabels.set(dir, lbl);
       } else {
-        lbl.tint = cssColorToHex(clusterFill);
-        lbl.scale.set(lblScale);
+        lbl.style.fill = cssColorToHex(clusterFill);
+        lbl.scale.set(finalLblScale);
       }
 
       // Top-level labels offset above to avoid overlap with children
@@ -2362,7 +2423,12 @@ function updateFrame(st) {
         const breathe = isAlive ? organicBreathe(now, 2500, segHash) * 0.15 : 0;
         const baseAlpha = 0.15 + recency * 0.55;
         const alpha = Math.max(0.05, (baseAlpha + breathe) * focusMult);
-        const width = 1.5 + recency * 2.5;
+        // Fixed screen-pixel width: divide by scale so world-space line stays constant on screen
+        // Clamp so it doesn't become absurdly thick in world space at very low zoom
+        const rawWidth = 1.5 + recency * 2.0;
+        const scaledWidth = rawWidth / Math.max(scale, 0.15);
+        const width = Math.min(scaledWidth, rawWidth * 5); // cap at 5x nominal
+        const glowWidth = Math.min((rawWidth + 2) / Math.max(scale, 0.15), (rawWidth + 2) * 5);
 
         // Interpolated endpoint for progressive drawing
         const fullDx = tn.x - fn.x, fullDy = tn.y - fn.y;
@@ -2370,11 +2436,9 @@ function updateFrame(st) {
         const endY = fn.y + fullDy * drawProgress;
 
         // Solid glowing line (distinct from dashed cluster boundaries and thin node edges)
-        // Outer glow pass (wider, more transparent)
         st.trailGfx.moveTo(fn.x, fn.y);
         st.trailGfx.lineTo(endX, endY);
-        st.trailGfx.stroke({ width: width + 3, color, alpha: alpha * 0.2 });
-        // Core line (solid, bright)
+        st.trailGfx.stroke({ width: glowWidth, color, alpha: alpha * 0.2 });
         st.trailGfx.moveTo(fn.x, fn.y);
         st.trailGfx.lineTo(endX, endY);
         st.trailGfx.stroke({ width, color, alpha });

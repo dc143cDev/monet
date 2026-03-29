@@ -590,15 +590,25 @@ export class JsonlWatcher {
 
   /** Build replay data for a session (full JSONL parse) */
   getReplayData(sessionId: string): SessionReplayData | null {
-    // Find JSONL file
+    // Find JSONL file — try multiple encoded paths
     const encoded = this.encodeProjectPath(this.projectPath);
+    const sessionFile = `${sessionId}.jsonl`;
     const candidates = [
-      path.join(CLAUDE_DIR, encoded, `${sessionId}.jsonl`),
+      path.join(CLAUDE_DIR, encoded, sessionFile),
     ];
+    // Also scan all project dirs for the session file (handles encoding mismatches)
+    try {
+      for (const dir of fs.readdirSync(CLAUDE_DIR)) {
+        const p = path.join(CLAUDE_DIR, dir, sessionFile);
+        if (!candidates.includes(p)) candidates.push(p);
+      }
+    } catch {}
+
     let jsonlPath: string | null = null;
     for (const c of candidates) {
       if (fs.existsSync(c)) { jsonlPath = c; break; }
     }
+    console.log(`[Monet] Replay lookup: projectPath=${this.projectPath}, encoded=${encoded}, found=${jsonlPath}`);
     if (!jsonlPath) return null;
 
     try {
@@ -618,8 +628,15 @@ export class JsonlWatcher {
             const action = TOOL_MAP[toolName];
             if (!action) continue;
             const files: string[] = [];
-            if (input.file_path) files.push(String(input.file_path));
-            else if (input.path) files.push(String(input.path));
+            const rawPath = input.file_path ? String(input.file_path) : input.path ? String(input.path) : '';
+            if (rawPath) {
+              // Convert absolute paths to project-relative
+              const projPrefix = this.projectPath ? this.projectPath.replace(/\/+$/, '') + '/' : '';
+              const rel = projPrefix && rawPath.startsWith(projPrefix)
+                ? rawPath.slice(projPrefix.length)
+                : rawPath.replace(/^\/+/, '');
+              if (rel) files.push(rel);
+            }
             events.push({
               index: events.length,
               action,

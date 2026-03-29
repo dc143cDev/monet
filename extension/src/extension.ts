@@ -290,6 +290,7 @@ function handleWebViewMessage(msg: WebToExtMessage, context: vscode.ExtensionCon
 
 function handleFileContentRequest(filePath: string) {
   const workspacePath = getWorkspacePath();
+  console.log('[Monet] file-content request:', filePath, 'workspace:', workspacePath);
   if (!workspacePath || !filePath) return;
   try {
     const fullPath = path.join(workspacePath, filePath);
@@ -312,20 +313,82 @@ function handleFileContentRequest(filePath: string) {
       }
     }
     postToWebView({ type: 'file-content', data: { filePath, content, language: ext, editRanges } });
-  } catch { /* file not found or binary */ }
+  } catch (err) {
+    console.error('[Monet] file-content error:', filePath, err);
+  }
 }
 
 function handleFileHistoryRequest(filePath: string) {
-  if (!jsonlWatcher || !filePath) return;
-  const entries = jsonlWatcher.getFileHistory(filePath);
+  if (!filePath) return;
+  const workspacePath = getWorkspacePath() || '';
+
+  // Try live cache first
+  let entries = jsonlWatcher?.getFileHistory(filePath) || [];
+
+  // If empty, scan JSONL files for historical data
+  if (entries.length === 0 && workspacePath) {
+    entries = scanJsonlForFileHistory(filePath, workspacePath);
+  }
+
   postToWebView({ type: 'file-history', data: { filePath, entries } });
 }
 
+/** Scan JSONL files for a specific file's activity history */
+function scanJsonlForFileHistory(filePath: string, workspacePath: string): any[] {
+  const CLAUDE_DIR = path.join(os.homedir(), '.claude', 'projects');
+  const entries: any[] = [];
+  try {
+    for (const projectDir of fs.readdirSync(CLAUDE_DIR)) {
+      const dir = path.join(CLAUDE_DIR, projectDir);
+      if (!fs.statSync(dir).isDirectory()) continue;
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith('.jsonl')) continue;
+        const sessionId = file.replace('.jsonl', '');
+        const fp = path.join(dir, file);
+        try {
+          const content = fs.readFileSync(fp, 'utf-8');
+          for (const line of content.split('\n')) {
+            if (!line) continue;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue;
+              const ts = ev.timestamp ? new Date(ev.timestamp).getTime() : 0;
+              for (const block of ev.message.content) {
+                if (block.type !== 'tool_use') continue;
+                const input = block.input || {};
+                const rawPath = input.file_path ? String(input.file_path) : input.path ? String(input.path) : '';
+                const projPrefix = workspacePath.replace(/\/+$/, '') + '/';
+                const rel = rawPath.startsWith(projPrefix) ? rawPath.slice(projPrefix.length) : rawPath.replace(/^\/+/, '');
+                if (rel === filePath) {
+                  const TOOL_MAP: Record<string, string> = { Read: 'read', Edit: 'edit', Write: 'write', Bash: 'bash', Glob: 'glob', Grep: 'grep' };
+                  const action = TOOL_MAP[block.name];
+                  if (!action) continue;
+                  const editInfo = block.name === 'Edit' ? { oldString: String(input.old_string || ''), newString: String(input.new_string || '') } : undefined;
+                  entries.push({ sessionId, action, toolName: block.name, timestamp: ts, editInfo });
+                }
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  entries.sort((a: any, b: any) => a.timestamp - b.timestamp);
+  return entries.slice(-50);
+}
+
 function handleReplayRequest(sessionId: string) {
-  if (!jsonlWatcher || !sessionId) return;
+  if (!jsonlWatcher || !sessionId) {
+    console.log('[Monet] Replay: no watcher or sessionId', { sessionId, hasWatcher: !!jsonlWatcher });
+    return;
+  }
+  console.log('[Monet] Replay requested for session:', sessionId);
   const data = jsonlWatcher.getReplayData(sessionId);
   if (data) {
+    console.log(`[Monet] Replay data: ${data.events.length} events, duration=${data.totalDuration}ms`);
     postToWebView({ type: 'replay-data', data });
+  } else {
+    console.log('[Monet] Replay: no data found for session', sessionId);
   }
 }
 
