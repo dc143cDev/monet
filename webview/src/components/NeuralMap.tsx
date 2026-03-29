@@ -553,6 +553,11 @@ export default function NeuralMap() {
           }
           const isActionChange = prev && prev.action !== activity.action && isMutation;
 
+          // Accumulate edit heat count across all sessions
+          const prevHeat = prev?.editHeat || 0;
+          const isEdit = activity.action === 'edit' || activity.action === 'write';
+          const newHeat = isEdit ? prevHeat + 1 : prevHeat;
+
           activeNodes.current.set(nodeId, {
             color,
             intensity: effectiveIntensity,
@@ -562,6 +567,7 @@ export default function NeuralMap() {
             sessionId: activity.sessionId,
             taskName: activity.taskName,
             action: activity.action,
+            editHeat: newHeat,
             rivalSeverity: activity.rivalSeverity || null,
           });
 
@@ -1165,6 +1171,7 @@ export default function NeuralMap() {
     const st = stateRef.current;
     st.nodes = graphInput.nodes;
     st.links = graphInput.links;
+    st._nodeById = null; // invalidate cache
 
     // Kill previous worker
     if (st._simWorker) {
@@ -1897,7 +1904,7 @@ function updateHoverState(st) {
 // ── Build link Sprites (one Sprite per link — no per-frame Graphics) ──
 // ── Draw links using Graphics (dirty-flag: only when positions change) ──
 function drawLinks(st) {
-  if (!st.linkLayer) return; // Setup not done yet
+  if (!st.linkLayer) return;
   if (!st.linkGfx) {
     st.linkGfx = new Graphics();
     st.linkLayer.addChild(st.linkGfx);
@@ -1906,18 +1913,57 @@ function drawLinks(st) {
 
   const showDirEdges = st.importEdgeCount === 0;
   const dark = isDarkTheme();
+  const edgeColor = cssColorToHex(getCssVar('--graph-edge-hex') || (dark ? '#a1a1aa' : '#71717a'));
   const alpha = showDirEdges ? (dark ? 0.40 : 0.30) : (dark ? 0.50 : 0.40);
+  const scale = st.world ? st.world.scale.x : 1;
+
+  // Collect active node IDs for 1-hop highlight
+  const activeMap = st._activeNodesRef?.current;
+  const wcm = st._workerColorMapRef?.current;
+  const activeNodeIds = activeMap ? new Set(activeMap.keys()) : new Set();
+
+  // Build node lookup for resolving string IDs (Worker doesn't convert to object refs)
+  const nodeById = st._nodeById || new Map();
+  if (nodeById.size === 0) {
+    for (const n of st.nodes) nodeById.set(n.id, n);
+    st._nodeById = nodeById;
+  }
 
   for (const link of st.links) {
     if (link._type === 'directory' && !showDirEdges) continue;
     if (link._type === 'import' && showDirEdges) continue;
-    const s = link.source, t = link.target;
-    if (s.x == null || t.x == null) continue;
-    st.linkGfx.moveTo(s.x, s.y);
-    st.linkGfx.lineTo(t.x, t.y);
+    // Resolve source/target: may be string ID (Worker mode) or object ref (fallback mode)
+    const s = typeof link.source === 'object' ? link.source : nodeById.get(link.source);
+    const t = typeof link.target === 'object' ? link.target : nodeById.get(link.target);
+    if (!s || !t || s.x == null || t.x == null) continue;
+
+    const sid = s.id || link.source;
+    const tid = t.id || link.target;
+
+    // 1-hop highlight: if either endpoint is active, draw glowing session-colored line
+    const sActive = activeMap?.get(sid);
+    const tActive = activeMap?.get(tid);
+    const highlight = sActive || tActive;
+
+    if (highlight) {
+      // Highlighted: session color glow + core (drawn per-link for individual color)
+      const act = sActive || tActive;
+      const sessId = act.sessionId || act.taskId;
+      const sessionColor = cssColorToHex(wcm?.get(act.taskId) || wcm?.get(sessId) || act.color || '#60a5fa');
+      st.linkGfx.moveTo(s.x, s.y);
+      st.linkGfx.lineTo(t.x, t.y);
+      st.linkGfx.stroke({ width: 3.0 / scale, color: sessionColor, alpha: 0.25 });
+      st.linkGfx.moveTo(s.x, s.y);
+      st.linkGfx.lineTo(t.x, t.y);
+      st.linkGfx.stroke({ width: 1.2 / scale, color: sessionColor, alpha: 0.7 });
+    } else {
+      // Normal: batch all into single path (one stroke call at end)
+      st.linkGfx.moveTo(s.x, s.y);
+      st.linkGfx.lineTo(t.x, t.y);
+    }
   }
-  const edgeColor = cssColorToHex(getCssVar('--graph-edge-hex') || (dark ? '#a1a1aa' : '#71717a'));
-  st.linkGfx.stroke({ width: 1.0, color: edgeColor, alpha });
+  // Single batch stroke for all normal (non-highlighted) links
+  st.linkGfx.stroke({ width: 0.8, color: edgeColor, alpha });
 }
 
 function updateLinkPositions(st) {
@@ -2114,17 +2160,22 @@ function updateFrame(st) {
       const isRead = activity && activity.action === 'read';
       const isScanGlow = activity && (activity.action === 'glob' || activity.action === 'grep');
 
+      // Heat level: cumulative edits → escalating glow intensity
+      const editHeat = activity?.editHeat || 0;
+      const heatStage = editHeat < 3 ? 0 : editHeat < 6 ? 1 : 2; // 0=normal, 1=warm, 2=hot
+      const heatBonus = heatStage * 8;       // glow size bonus
+      const heatAlpha = heatStage * 0.08;    // glow alpha bonus
+
       // Tier 1: Edit/Write — strongest: large glow + node scale pulse
-      // Tier 2: Read/Scan — medium: visible glow (scan = brief bright flash)
+      // Tier 2: Read/Scan — medium: visible glow
       // Tier 3: Heartbeat/residual — soft glow
       let alphaMultiplier, sizeBonus, nodePulse;
       const nHash = simpleHash(node.id);
       if (isMutation || isPersisted) {
-        // Tier 1: organic pulse — fast swell, slow release
-        const pulse = organicBreathe(now, 800, nHash);
-        alphaMultiplier = 0.5 + pulse * 0.25;
-        sizeBonus = 30;
-        nodePulse = 1.0 + pulse * 0.3; // 1.0→1.3
+        const pulse = organicBreathe(now, heatStage >= 2 ? 500 : 800, nHash); // faster pulse when hot
+        alphaMultiplier = 0.5 + pulse * 0.25 + heatAlpha;
+        sizeBonus = 30 + heatBonus;
+        nodePulse = 1.0 + pulse * (0.3 + heatStage * 0.1); // 1.3→1.5 when hot
       } else if (isRead || isScanGlow) {
         alphaMultiplier = 0.45;
         sizeBonus = 15;
@@ -2247,6 +2298,17 @@ function updateFrame(st) {
     const hoverScale = isHovered ? 1.2 : 1.0;
     const currentDotScale = Math.max(0.5, Math.min(1.0, (scale - 0.3) / 0.4));
     sprite.circle.scale.set(currentDotScale * sprite._baseScale * hoverScale);
+
+    // Heat shake: stage 2 (6+ edits) → micro vibration
+    const _heat = activity?.editHeat || 0;
+    const _heatStage = _heat < 3 ? 0 : _heat < 6 ? 1 : 2;
+    if (_heatStage >= 2 && glowIntensity > 0.1) {
+      const shakeAmp = 0.8;
+      const _nHash = simpleHash(node.id);
+      const shakeX = (Math.sin(now * 0.03 + _nHash * 100) * shakeAmp);
+      const shakeY = (Math.cos(now * 0.037 + _nHash * 77) * shakeAmp);
+      sprite.container.position.set(node.x + shakeX, node.y + shakeY);
+    }
 
     // ── Session focus: dim entire node (circle + label) when session(s) are focused ──
     if (hasFocusedSessions) {
@@ -2379,9 +2441,9 @@ function updateFrame(st) {
       }
 
       if (clusterAlpha < 0.003) continue;
-      const lineWidth = Math.max(0.5, 1.5 * ringVis) / scale;
-      const dashLen = (4 + (depth || 0) * 0.5) / scale;
-      drawDashedCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth, dashLen);
+      const lineWidth = Math.max(0.4, 1.2 * ringVis) / scale;
+      // Solid circle (not dashed) — clusters are confirmed structure
+      drawSolidCircle(clusterGfx, cx, cy, r, clusterColor, clusterAlpha, lineWidth);
     }
   }
 
@@ -2676,6 +2738,30 @@ function getDominantColor(nodes) {
 }
 
 // ── Draw a dashed circle using line segments ──
+// ── Draw a solid circle (for cluster boundaries) ──
+function drawSolidCircle(gfx, cx, cy, radius, color, alpha, lineWidth) {
+  gfx.circle(cx, cy, radius);
+  gfx.stroke({ width: lineWidth, color, alpha });
+}
+
+// ── Draw a dashed line segment ──
+function drawDashedLine(gfx, x1, y1, x2, y2, dashLen, gapLen, color, alpha, lineWidth) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 1) return;
+  const ux = dx / len, uy = dy / len;
+  const period = dashLen + gapLen;
+  let d = 0;
+  while (d < len) {
+    const segEnd = Math.min(d + dashLen, len);
+    gfx.moveTo(x1 + ux * d, y1 + uy * segEnd > d ? uy * d : uy * d);
+    gfx.moveTo(x1 + ux * d, y1 + uy * d);
+    gfx.lineTo(x1 + ux * segEnd, y1 + uy * segEnd);
+    d += period;
+  }
+  gfx.stroke({ width: lineWidth, color, alpha });
+}
+
 function drawDashedCircle(gfx, cx, cy, radius, color, alpha, lineWidth, dashLen) {
   const circumference = 2 * Math.PI * radius;
   const segments = Math.max(8, Math.floor(circumference / (dashLen * 2)));
