@@ -197,24 +197,10 @@ export class JsonlWatcher {
         } catch { /* skip */ }
       }
 
-      // Also scan subagents/ directories for active sub-agent JSONL files
-      const subagentsParents = fs.readdirSync(dir, { withFileTypes: true })
-        .filter(d => d.isDirectory());
-      for (const parent of subagentsParents) {
-        const subDir = path.join(dir, parent.name, 'subagents');
-        if (fs.existsSync(subDir)) {
-          const subFiles = fs.readdirSync(subDir).filter(f => f.endsWith('.jsonl'));
-          for (const sf of subFiles) {
-            const sfPath = path.join(subDir, sf);
-            try {
-              const stat = fs.statSync(sfPath);
-              if (stat.mtimeMs > cutoff) {
-                this.watchFile(sfPath);
-              }
-            } catch { /* skip */ }
-          }
-        }
-      }
+      // NOTE: Do NOT scan subagents/ directories here.
+      // Sub-agents are detected via agentId field in the parent session's JSONL.
+      // Watching subagent JSONL files directly causes them to register as
+      // independent sessions, cluttering the session card list.
 
       // Watch for NEW files (future sessions)
       const watcher = fs.watch(dir, { recursive: false }, (eventType, filename) => {
@@ -233,6 +219,9 @@ export class JsonlWatcher {
 
   private watchFile(filePath: string): void {
     if (this.watchers.has(filePath)) return;
+    // Skip subagent JSONL files — they register as independent sessions
+    // Sub-agents are tracked via agentId in parent session's JSONL
+    if (filePath.includes('/subagents/')) return;
 
     try {
       const stat = fs.statSync(filePath);

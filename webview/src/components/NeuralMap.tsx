@@ -213,9 +213,16 @@ export default function NeuralMap() {
     if (st.trailGfx) st.trailGfx.clear();
 
     // Build a resolve function: map file paths to existing nodeSprite keys
+    const projPath = useGraph.getState().projectPath;
+    const projPrefix = projPath ? projPath.replace(/\/+$/, '') + '/' : '';
     function resolveFile(f: string): string | null {
       if (!f || !st.nodeSprites) return null;
       if (st.nodeSprites.has(f)) return f;
+      // Strip project path prefix (JSONL stores absolute paths)
+      if (projPrefix && f.startsWith(projPrefix)) {
+        const rel = f.slice(projPrefix.length);
+        if (st.nodeSprites.has(rel)) return rel;
+      }
       // Try stripping leading slashes
       const stripped = f.replace(/^\/+/, '');
       if (st.nodeSprites.has(stripped)) return stripped;

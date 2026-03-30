@@ -50,7 +50,7 @@ export function updateFrame(st: any) {
   updateRipplesAndParticles(st, now, scale, rippleList, particleList);
 
   // ── Worker trail lines ──
-  updateTrails(st, now, scale, storeState, hasFocusedSessions, focusedSet);
+  updateTrails(st, now, scale, storeState, hasFocusedSessions, focusedSet, hiddenSet);
 }
 
 // ── Node visuals: glow, rings, breathing, heat ──
@@ -83,6 +83,7 @@ function updateNodeVisuals(
       if (sessionsMap?.size > 0) {
         for (const [sId, session] of sessionsMap) {
           if (!(session as any).isActive) continue;
+          if (hiddenSet?.has(sId)) continue; // skip hidden sessions
           const lastHB = heartbeats[sId] || 0;
           const isAlive = (now - lastHB) < 8000;
           const isThinking = !!thinkingWorkers[sId];
@@ -433,7 +434,8 @@ const _trailParticleState: Map<string, { t: number[] }> = new Map();
 
 function updateTrails(
   st: any, now: number, scale: number, storeState: any,
-  hasFocusedSessions: boolean, focusedSet: Set<string> | undefined
+  hasFocusedSessions: boolean, focusedSet: Set<string> | undefined,
+  hiddenSet?: Set<string>
 ) {
   if (!st.trailGfx || !st._workerTrailsRef?.current) return;
   st.trailGfx.clear();
@@ -460,6 +462,7 @@ function updateTrails(
     if (taskState === 'completed') continue;
 
     const sessionId = taskId.includes(':') ? taskId.split(':')[0] : taskId;
+    if (hiddenSet?.has(sessionId)) continue; // skip hidden sessions
     const colorStr = wcm?.get(taskId) || wcm?.get(sessionId) || '#60a5fa';
     const color = cssColorToHex(colorStr);
     const segCount = entries.length - 1;
