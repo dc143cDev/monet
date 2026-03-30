@@ -56,24 +56,21 @@ export function drawLinks(st: any) {
     const sid = s.id || link.source;
     const tid = t.id || link.target;
 
-    // 1-hop highlight: if either endpoint is active, draw glowing session-colored line
+    // 1-hop tinting: if either endpoint is active, tint the link with session color
+    // (same line thickness, just color changes — no extra glow lines)
     const sActive = activeMap?.get(sid);
     const tActive = activeMap?.get(tid);
     const highlight = sActive || tActive;
+
+    st.linkGfx.moveTo(s.x, s.y);
+    st.linkGfx.lineTo(t.x, t.y);
 
     if (highlight) {
       const act = sActive || tActive;
       const sessId = act.sessionId || act.taskId;
       const sessionColor = cssColorToHex(wcm?.get(act.taskId) || wcm?.get(sessId) || act.color || '#60a5fa');
-      st.linkGfx.moveTo(s.x, s.y);
-      st.linkGfx.lineTo(t.x, t.y);
-      st.linkGfx.stroke({ width: 3.0 / scale, color: sessionColor, alpha: 0.25 });
-      st.linkGfx.moveTo(s.x, s.y);
-      st.linkGfx.lineTo(t.x, t.y);
-      st.linkGfx.stroke({ width: 1.2 / scale, color: sessionColor, alpha: 0.7 });
-    } else {
-      st.linkGfx.moveTo(s.x, s.y);
-      st.linkGfx.lineTo(t.x, t.y);
+      // Tint with session color at normal line width — no thickness change
+      st.linkGfx.stroke({ width: 0.8, color: sessionColor, alpha: Math.min(0.8, alpha + 0.3) });
     }
   }
   // Single batch stroke for all normal (non-highlighted) links

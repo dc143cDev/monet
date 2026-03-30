@@ -616,7 +616,11 @@ export class JsonlWatcher {
             const files: string[] = [];
             // Extract file paths from various input fields
             const projPrefix = this.projectPath ? this.projectPath.replace(/\/+$/, '') + '/' : '';
-            for (const key of ['file_path', 'path', 'pattern']) {
+            // For Glob/Grep: prefer 'path' field (directory), skip 'pattern' (contains wildcards)
+            const pathKeys = (toolName === 'Glob' || toolName === 'Grep')
+              ? ['file_path', 'path']
+              : ['file_path', 'path', 'pattern'];
+            for (const key of pathKeys) {
               const val = input[key];
               if (typeof val === 'string' && val.length > 0 && val !== '.' && val !== './') {
                 let rel = val;
@@ -670,13 +674,34 @@ export class JsonlWatcher {
 
       // Map to fixed 10s timeline
       const TOTAL_MS = 10000;
-      const gap = Math.max(200, TOTAL_MS / events.length);
-      const actualTotal = gap * events.length;
-      for (let i = 0; i < events.length; i++) {
-        events[i].playbackTime = Math.min(TOTAL_MS, i * gap);
+      const firstTs = events[0].timestamp;
+      const lastTs = events[events.length - 1].timestamp;
+      const timeSpan = lastTs - firstTs;
+
+      if (timeSpan > 1000) {
+        // Real timestamps available — proportional mapping
+        for (const ev of events) {
+          ev.playbackTime = ((ev.timestamp - firstTs) / timeSpan) * TOTAL_MS;
+        }
+      } else {
+        // Timestamps missing or too close — uniform distribution
+        const gap = TOTAL_MS / Math.max(1, events.length);
+        for (let i = 0; i < events.length; i++) {
+          events[i].playbackTime = i * gap;
+        }
+      }
+      // Ensure minimum gap between events (50ms) so rapid bursts are visually distinguishable
+      for (let i = 1; i < events.length; i++) {
+        if (events[i].playbackTime - events[i - 1].playbackTime < 50) {
+          events[i].playbackTime = events[i - 1].playbackTime + 50;
+        }
+      }
+      // Clamp to TOTAL_MS
+      for (const ev of events) {
+        ev.playbackTime = Math.min(TOTAL_MS, ev.playbackTime);
       }
 
-      return { sessionId, events, totalDuration: Math.min(TOTAL_MS, actualTotal) };
+      return { sessionId, events, totalDuration: TOTAL_MS };
     } catch {
       return null;
     }

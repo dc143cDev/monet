@@ -177,24 +177,32 @@ export default function NeuralMap() {
     const wcm = workerColorMap.current;
     const color = wcm.get(sessionId) || '#60a5fa';
 
-    // Clear all existing animations — immediate visual reset
-    activeNodes.current.clear();
+    // Clear only the replay session's animations — preserve other sessions
+    for (const [nodeId, act] of activeNodes.current) {
+      const sid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
+      if (sid === sessionId) activeNodes.current.delete(nodeId);
+    }
+    workerTrails.current.delete(sessionId);
+    workerLastFile.current.delete(sessionId);
+    // Ripples/particles are transient — safe to clear all
     ripples.current.length = 0;
     travelingParticles.current.length = 0;
-    workerTrails.current.clear();
-    workerLastFile.current.clear();
-    // Force all sprite glows off immediately (don't wait for fade)
+    // Reset glow only for nodes not owned by another session
     if (st.nodeSprites) {
-      for (const [, sprite] of st.nodeSprites) {
-        sprite.glow.visible = false;
-        sprite.glow.alpha = 0;
-        sprite.teamRing.visible = false;
-        sprite.teamRing.alpha = 0;
-        sprite.rivalRing.visible = false;
-        sprite.commitRing.visible = false;
+      for (const [nodeId, sprite] of st.nodeSprites) {
+        const act = activeNodes.current.get(nodeId);
+        if (!act) {
+          // No other session owns this node — reset glow
+          sprite.glow.visible = false;
+          sprite.glow.alpha = 0;
+          sprite.teamRing.visible = false;
+          sprite.teamRing.alpha = 0;
+          sprite.rivalRing.visible = false;
+          sprite.commitRing.visible = false;
+        }
       }
     }
-    // Clear trail graphics
+    // Clear trail graphics (remaining sessions' trails redraw next frame)
     if (st.trailGfx) st.trailGfx.clear();
 
     // Build a resolve function: map file paths to existing nodeSprite keys
@@ -222,6 +230,14 @@ export default function NeuralMap() {
     function tick() {
       const elapsed = Date.now() - startedAt;
       if (elapsed >= 10000) {
+        // Clean up replay session's activeNodes so glows don't persist
+        for (const [nodeId, act] of activeNodes.current) {
+          if (act.taskId === sessionId || act.taskName === 'Replay') {
+            activeNodes.current.delete(nodeId);
+          }
+        }
+        workerTrails.current.delete(sessionId);
+        workerLastFile.current.delete(sessionId);
         useGraph.getState().stopReplay();
         return;
       }
@@ -235,20 +251,13 @@ export default function NeuralMap() {
             const nodeId = resolveFile(f);
             if (nodeId) resolvedFiles.push(nodeId);
           }
-          // Fallback 1: previous event's file
+          // Fallback 1: previous event's file (workerLastFile)
           if (resolvedFiles.length === 0) {
             const prev = workerLastFile.current.get(sessionId);
             if (prev && st.nodeSprites?.has(prev)) resolvedFiles.push(prev);
           }
-          // Fallback 2: pick a root-level node (same as live activity fallback)
-          if (resolvedFiles.length === 0 && st.nodeSprites && st.nodeSprites.size > 0) {
-            let rootNode: string | null = null;
-            for (const [nid, sp] of st.nodeSprites) {
-              if (!sp.node.dir || !sp.node.dir.includes('/')) { rootNode = nid; break; }
-            }
-            if (!rootNode) rootNode = st.nodeSprites.keys().next().value;
-            if (rootNode) resolvedFiles.push(rootNode);
-          }
+          // No further fallback — skip unresolvable events (no ripple for random root nodes)
+          if (resolvedFiles.length === 0) continue;
           // Trigger visual effects
           for (const nodeId of resolvedFiles) {
             activeNodes.current.set(nodeId, {
@@ -849,9 +858,10 @@ export default function NeuralMap() {
         const hitNode = findNodeAt(st, worldPos.x, worldPos.y, 15);
 
         if (hitNode) {
-          // Start node drag
+          // Start node drag — capture pointer so events continue even outside canvas
           st._draggingNode = hitNode;
           st._dragStarted = false;
+          try { app.canvas.setPointerCapture(e.pointerId); } catch {}
           // Send drag-start to Worker (or local simulation)
           const dragIdx = st._nodeIndex?.get(hitNode.id);
           if (st._simWorker && dragIdx != null) {
@@ -932,8 +942,10 @@ export default function NeuralMap() {
         }
       });
 
-      const handlePointerUp = () => {
+      const handlePointerUp = (e?: PointerEvent) => {
         if (st._draggingNode) {
+          // Release pointer capture
+          if (e) { try { app.canvas.releasePointerCapture(e.pointerId); } catch {} }
           const dragIdx = st._nodeIndex?.get(st._draggingNode.id);
           if (st._simWorker && dragIdx != null) {
             st._simWorker.postMessage({ type: 'drag-end', nodeIndex: dragIdx });
@@ -959,8 +971,11 @@ export default function NeuralMap() {
         }
       };
 
-      app.canvas.addEventListener('pointerup', handlePointerUp);
-      app.canvas.addEventListener('pointerleave', handlePointerUp);
+      app.canvas.addEventListener('pointerup', (e) => handlePointerUp(e));
+      app.canvas.addEventListener('pointerleave', (e) => {
+        if (st._draggingNode) return; // Pointer capture handles drag — don't release
+        handlePointerUp(e);
+      });
 
       // ── Click detection (for empty space click to deselect) ──
       app.canvas.addEventListener('click', (e) => {

@@ -336,15 +336,9 @@ function updateNodeVisuals(
       sprite.container.position.set(node.x + shakeX, node.y + shakeY);
     }
 
-    // Session focus dimming
-    if (hasFocusedSessions) {
-      const actSid = activity?.sessionId || (activity?.taskId?.includes(':') ? activity.taskId.split(':')[0] : activity?.taskId);
-      const belongsToFocused = (actSid && focusedSet!.has(actSid)) || (activity?.taskId && focusedSet!.has(activity.taskId));
-      const targetAlpha = belongsToFocused ? 1.0 : 0.08;
-      sprite.container.alpha += (targetAlpha - sprite.container.alpha) * 0.12;
-    } else if (sprite.container.alpha < 0.99) {
-      sprite.container.alpha += (1.0 - sprite.container.alpha) * 0.1;
-    }
+    // Session focus dimming is managed exclusively by interactions.ts updateHoverState().
+    // DO NOT touch container.alpha here — any modification creates a competing lerp
+    // that causes visible flicker (two functions fighting over the same property).
   }
 }
 
@@ -542,7 +536,7 @@ function updateTrails(
         };
       }
 
-      // Quadratic Bezier path through midpoints (item 3)
+      // Catmull-Rom → Cubic Bezier: curve passes through every node position
       // 2-pass: glow then core
       for (let pass = 0; pass < 2; pass++) {
         const w = pass === 0 ? glowWidth : coreWidth;
@@ -553,21 +547,23 @@ function updateTrails(
           st.trailGfx.moveTo(subPts[0].x, subPts[0].y);
           st.trailGfx.lineTo(subPts[1].x, subPts[1].y);
         } else {
-          // Bezier: move to first point, line to first midpoint,
-          // then quadraticCurveTo through each node position to next midpoint
+          // Catmull-Rom to Cubic Bezier conversion
+          // For segment (P[i], P[i+1]), control points are:
+          //   CP1 = P[i]   + (P[i+1] - P[i-1]) / 6
+          //   CP2 = P[i+1] - (P[i+2] - P[i])   / 6
+          // Ghost points: P[-1] = P[0], P[n] = P[n-1]
           st.trailGfx.moveTo(subPts[0].x, subPts[0].y);
-          const mid0x = (subPts[0].x + subPts[1].x) * 0.5;
-          const mid0y = (subPts[0].y + subPts[1].y) * 0.5;
-          st.trailGfx.lineTo(mid0x, mid0y);
-          for (let j = 1; j < subPts.length - 1; j++) {
-            const cpx = subPts[j].x, cpy = subPts[j].y;
-            const midx = (subPts[j].x + subPts[j + 1].x) * 0.5;
-            const midy = (subPts[j].y + subPts[j + 1].y) * 0.5;
-            st.trailGfx.quadraticCurveTo(cpx, cpy, midx, midy);
+          for (let j = 0; j < subPts.length - 1; j++) {
+            const p0 = j > 0 ? subPts[j - 1] : subPts[0]; // ghost P[-1]
+            const p1 = subPts[j];
+            const p2 = subPts[j + 1];
+            const p3 = j + 2 < subPts.length ? subPts[j + 2] : subPts[subPts.length - 1]; // ghost P[n]
+            const cp1x = p1.x + (p2.x - p0.x) / 6;
+            const cp1y = p1.y + (p2.y - p0.y) / 6;
+            const cp2x = p2.x - (p3.x - p1.x) / 6;
+            const cp2y = p2.y - (p3.y - p1.y) / 6;
+            st.trailGfx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
           }
-          // Line to last point
-          const last = subPts[subPts.length - 1];
-          st.trailGfx.lineTo(last.x, last.y);
         }
         st.trailGfx.stroke({ width: w, color, alpha: a });
       }
@@ -605,8 +601,12 @@ function updateTrails(
     }
 
     // ── Trail particles flowing along the path (item 4) ──
-    if (st.effectPool && pts.length >= 2 && isFocusedTeam && isAlive) {
-      const PARTICLES_PER_TRAIL = 3;
+    // Idle detection: particles slow down and hide when no recent heartbeat
+    const idleTime = (now - lastHB) / 1000;
+    const idleFactor = idleTime < 3 ? 1.0 : idleTime < 10 ? Math.max(0, 1 - (idleTime - 3) / 7) : 0;
+
+    if (st.effectPool && pts.length >= 2 && isFocusedTeam && isAlive && idleFactor > 0) {
+      const PARTICLES_PER_TRAIL = 2;
       // Init or retrieve particle t-values for this trail
       let pState = _trailParticleState.get(taskId);
       if (!pState || pState.t.length !== PARTICLES_PER_TRAIL) {
@@ -627,8 +627,8 @@ function updateTrails(
       const totalLen = cumLen[pts.length - 1];
       if (totalLen > 1) {
         for (let p = 0; p < PARTICLES_PER_TRAIL; p++) {
-          // Advance t
-          pState.t[p] += 0.3 * dt; // 0.3/sec
+          // Advance t: base speed 0.12/sec, scaled by idleFactor
+          pState.t[p] += 0.12 * idleFactor * dt;
           if (pState.t[p] > 1) pState.t[p] -= 1;
           const t = pState.t[p];
           const targetDist = t * totalLen;
@@ -647,11 +647,15 @@ function updateTrails(
           if (trailPoolIdx >= poolLen) break;
           const s = st.effectPool[trailPoolIdx++];
           s.visible = true;
+          // Use glow texture for soft light orb effect
+          if (st.sharedTextures?.glowTexture) {
+            s.texture = st.sharedTextures.glowTexture;
+          }
           s.position.set(px, py);
-          const particleSize = Math.max(2, avgNodeRadius * 0.2);
+          const particleSize = Math.max(2, avgNodeRadius * 0.35);
           s.scale.set(particleSize * 2 / texSize / Math.max(scale, 0.15));
           s.tint = color;
-          s.alpha = 0.7 * focusMult;
+          s.alpha = 0.5 * focusMult * idleFactor;
         }
       }
     }

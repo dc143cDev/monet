@@ -612,12 +612,14 @@ function autoRegisterHooks(port: number) {
     }
 
     // HTTP hooks — PostToolUse only (no PreToolUse: it blocks tool execution)
-    // Narrow matcher to file-relevant tools only (skip Task, WebSearch, etc.)
+    // Use '.*' matcher to capture all tools including Agent (needed for external
+    // CLI sessions that touch project files). The hook-server filters by project
+    // path internally, and timeout:1 ensures non-blocking observation.
     const httpHook = [{ type: 'http', url: hookUrl, timeout: 1 }];
 
     existing.hooks = {
       ...(existing.hooks || {}),
-      PostToolUse: [{ matcher: 'Read|Edit|Write|Bash|Glob|Grep', hooks: httpHook }],
+      PostToolUse: [{ matcher: '.*', hooks: httpHook }],
       SessionStart: [{ hooks: httpHook }],
       SessionEnd: [{ hooks: httpHook }],
     };

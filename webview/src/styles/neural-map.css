@@ -116,7 +116,8 @@ body {
   overflow-x: auto;
   overflow-y: visible;
   padding: 48px 8px 4px;
-  pointer-events: auto;
+  pointer-events: none;
+  user-select: none;
   scrollbar-width: none;
 }
 .session-cards-scroll::-webkit-scrollbar {
@@ -132,6 +133,7 @@ body {
   overflow: visible;
   font-size: 11px;
   cursor: default;
+  pointer-events: auto;
   transition: background 0.3s ease-out, border-color 0.3s ease-out, box-shadow 0.4s ease-out;
 }
 .session-card:hover,

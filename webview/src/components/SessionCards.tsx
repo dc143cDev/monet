@@ -14,7 +14,7 @@
  * Hover = temporary highlight (clears on leave unless pinned)
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useGraph, SessionInfo, FileActivity, EditConflict } from '../stores/useGraph';
 import { postToExtension } from '../lib/vscode-bridge';
 
@@ -182,6 +182,7 @@ export default function SessionCards() {
   const stopReplay = useGraph(s => s.stopReplay);
 
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   // Force re-render every 2s for elapsed time
   const [, setTick] = useState(0);
@@ -233,11 +234,18 @@ export default function SessionCards() {
     });
   }, [removeFocusedSession]);
 
+  // Horizontal scroll: convert vertical wheel on cards to horizontal scroll
+  const handleCardWheel = useCallback((e: React.WheelEvent) => {
+    if (scrollRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      scrollRef.current.scrollLeft += e.deltaY;
+    }
+  }, []);
+
   if (sessionList.length === 0) return null;
 
   return (
     <div className="session-cards-overlay">
-      <div className="session-cards-scroll">
+      <div className="session-cards-scroll" ref={scrollRef}>
         {sessionList.map(session => {
           const lastAct = getLastActivity(session.id, fileActivity);
           const isThinking = thinkingSessions.has(session.id);
@@ -256,6 +264,7 @@ export default function SessionCards() {
               onMouseEnter={() => handleMouseEnter(session.id)}
               onMouseLeave={() => handleMouseLeave(session.id)}
               onClick={() => handleClick(session.id)}
+              onWheel={handleCardWheel}
             >
               {/* Header: status icon + name + close/status */}
               <div className="session-card-header">

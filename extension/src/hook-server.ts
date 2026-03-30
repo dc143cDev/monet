@@ -142,8 +142,9 @@ function normalizeHookEvent(hookEvent: HookEvent, projectPath?: string): FileAct
     }
   }
 
-  const action = TOOL_ACTION_MAP[toolName];
-  if (!action) return null;
+  // For unmapped tools (Agent, TodoWrite, WebSearch, etc.): use 'read' as fallback.
+  // Important for external CLI sessions where Agent tool reports sub-agent activity.
+  const action = TOOL_ACTION_MAP[toolName] || 'read';
 
   const files = extractFiles(hookEvent, projectPath);
 
@@ -224,11 +225,30 @@ export class HookServer {
   /** Check if any file paths in tool_input reference this project.
    *  Catches CLI-launched sessions working on project files from a different cwd. */
   private hasProjectFiles(event: HookEvent): boolean {
-    if (!this.projectPath || !event.tool_input) return false;
-    const input = event.tool_input;
-    for (const key of ['file_path', 'path', 'command']) {
-      const val = input[key];
-      if (typeof val === 'string' && val.includes(this.projectPath)) return true;
+    if (!this.projectPath) return false;
+    const pp = this.projectPath;
+    // Check tool_input fields (file_path, path, command, prompt, pattern, description)
+    if (event.tool_input) {
+      const input = event.tool_input;
+      for (const key of ['file_path', 'path', 'command', 'prompt', 'pattern', 'description']) {
+        const val = input[key];
+        if (typeof val === 'string' && val.includes(pp)) return true;
+      }
+    }
+    // Check tool_response for file paths
+    if (event.tool_response) {
+      const resp = event.tool_response;
+      if (typeof resp === 'object') {
+        const str = JSON.stringify(resp).slice(0, 2000);
+        if (str.includes(pp)) return true;
+      }
+    }
+    // Check transcript_path (contains project encoding)
+    if (event.transcript_path && typeof event.transcript_path === 'string') {
+      // transcript_path: ~/.claude/projects/{encoded-path}/{session}.jsonl
+      // encoded path replaces / with - in the project path
+      const encoded = pp.replace(/\//g, '-');
+      if (event.transcript_path.includes(encoded)) return true;
     }
     return false;
   }
