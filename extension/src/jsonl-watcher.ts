@@ -178,8 +178,8 @@ export class JsonlWatcher {
       const stat = fs.statSync(filePath);
       // Start from current end — only process NEW lines going forward
       this.filePositions.set(filePath, stat.size);
-      // Extract metadata from tail of existing file (model, firstPrompt, permissionMode)
-      this.extractMetadataFromTail(filePath, stat.size);
+      // Extract metadata from tail of existing file (async, fire-and-forget)
+      this.extractMetadataFromTail(filePath, stat.size).catch(() => {});
     } catch {
       this.filePositions.set(filePath, 0);
     }
@@ -196,17 +196,17 @@ export class JsonlWatcher {
     this.watchers.set(filePath, watcher);
   }
 
-  private readNewLines(filePath: string): void {
+  private async readNewLines(filePath: string): Promise<void> {
     const prevPos = this.filePositions.get(filePath) || 0;
 
     try {
-      const stat = fs.statSync(filePath);
+      const stat = await fs.promises.stat(filePath);
       if (stat.size <= prevPos) return;
 
-      const fd = fs.openSync(filePath, 'r');
+      const fh = await fs.promises.open(filePath, 'r');
       const buffer = Buffer.alloc(stat.size - prevPos);
-      fs.readSync(fd, buffer, 0, buffer.length, prevPos);
-      fs.closeSync(fd);
+      await fh.read(buffer, 0, buffer.length, prevPos);
+      await fh.close();
 
       this.filePositions.set(filePath, stat.size);
 
@@ -471,27 +471,27 @@ export class JsonlWatcher {
 
   /** Read last ~50 lines of an existing JSONL file to extract session metadata only.
    *  Does NOT emit file-activity events — avoids replaying old history. */
-  private extractMetadataFromTail(filePath: string, fileSize: number): void {
+  private async extractMetadataFromTail(filePath: string, fileSize: number): Promise<void> {
     const sessionId = path.basename(filePath, '.jsonl');
     // Read last 32KB (enough for ~50 lines)
     const tailSize = Math.min(fileSize, 32 * 1024);
     if (tailSize === 0) return;
 
     try {
-      const fd = fs.openSync(filePath, 'r');
+      const fh = await fs.promises.open(filePath, 'r');
       const buffer = Buffer.alloc(tailSize);
-      fs.readSync(fd, buffer, 0, tailSize, fileSize - tailSize);
-      fs.closeSync(fd);
+      await fh.read(buffer, 0, tailSize, fileSize - tailSize);
+      await fh.close();
 
       const lines = buffer.toString('utf-8').split('\n').filter(Boolean);
       // Also read first 8KB for firstPrompt (it's in the first user message)
       let firstLines: string[] = [];
       if (fileSize > tailSize) {
         const headSize = Math.min(fileSize, 8 * 1024);
-        const headFd = fs.openSync(filePath, 'r');
+        const headFh = await fs.promises.open(filePath, 'r');
         const headBuf = Buffer.alloc(headSize);
-        fs.readSync(headFd, headBuf, 0, headSize, 0);
-        fs.closeSync(headFd);
+        await headFh.read(headBuf, 0, headSize, 0);
+        await headFh.close();
         firstLines = headBuf.toString('utf-8').split('\n').filter(Boolean);
       } else {
         firstLines = lines;

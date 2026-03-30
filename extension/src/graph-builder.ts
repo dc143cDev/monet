@@ -158,17 +158,15 @@ function scanProjectFiles(projectPath: string, maxFiles = 5000, maxDepth = 10): 
         const ext = path.extname(entry.name).toLowerCase();
         let size = 0;
         try { size = fs.statSync(fullPath).size; } catch {}
-        // Count lines for text files (skip binary/large files)
+        // Estimate line count from file size (avoids blocking readFileSync on every file)
+        const fileType = FILE_TYPES[ext] || 'other';
         let lineCount: number | undefined;
         const textTypes = ['javascript','typescript','python','style','markup','config','doc','script',
           'go','rust','ruby','java','swift','kotlin','dart','c','php','lua','r','scala','zig','nim',
           'elixir','erlang','csharp','fsharp','sql','graphql'];
-        const fileType = FILE_TYPES[ext] || 'other';
-        if (textTypes.includes(fileType) && size < 500_000) {
-          try {
-            const content = fs.readFileSync(fullPath, 'utf-8');
-            lineCount = content.split('\n').length;
-          } catch {}
+        if (textTypes.includes(fileType) && size > 0 && size < 500_000) {
+          // ~40 bytes per line average for source code
+          lineCount = Math.round(size / 40);
         }
         files.push({
           path: relPath, name: entry.name,

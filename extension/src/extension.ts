@@ -63,6 +63,7 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  cleanupHooks();
   hookServer?.stop();
   jsonlWatcher?.stop();
   currentPanel?.dispose();
@@ -318,59 +319,69 @@ function handleFileContentRequest(filePath: string) {
   }
 }
 
-function handleFileHistoryRequest(filePath: string) {
+async function handleFileHistoryRequest(filePath: string) {
   if (!filePath) return;
   const workspacePath = getWorkspacePath() || '';
 
   // Try live cache first
   let entries = jsonlWatcher?.getFileHistory(filePath) || [];
 
-  // If empty, scan JSONL files for historical data
+  // If empty, scan JSONL files for historical data (async, project-scoped)
   if (entries.length === 0 && workspacePath) {
-    entries = scanJsonlForFileHistory(filePath, workspacePath);
+    entries = await scanJsonlForFileHistory(filePath, workspacePath);
   }
 
   postToWebView({ type: 'file-history', data: { filePath, entries } });
 }
 
-/** Scan JSONL files for a specific file's activity history */
-function scanJsonlForFileHistory(filePath: string, workspacePath: string): any[] {
+/** Scan JSONL files for a specific file's activity history.
+ *  Scoped to current project directory only (not all projects). */
+async function scanJsonlForFileHistory(filePath: string, workspacePath: string): Promise<any[]> {
   const CLAUDE_DIR = path.join(os.homedir(), '.claude', 'projects');
   const entries: any[] = [];
+
+  // Only scan the current project's JSONL directory — NOT all projects.
+  // Encoding: Claude Code replaces / with - (some versions also replace _ with -)
+  const primary = workspacePath.replace(/\//g, '-');
+  const alt = workspacePath.replace(/[/_]/g, '-');
+  let projectDir = '';
+  for (const candidate of [primary, alt]) {
+    const d = path.join(CLAUDE_DIR, candidate);
+    try { if ((await fs.promises.stat(d)).isDirectory()) { projectDir = d; break; } } catch {}
+  }
+  if (!projectDir) return entries;
+
   try {
-    for (const projectDir of fs.readdirSync(CLAUDE_DIR)) {
-      const dir = path.join(CLAUDE_DIR, projectDir);
-      if (!fs.statSync(dir).isDirectory()) continue;
-      for (const file of fs.readdirSync(dir)) {
-        if (!file.endsWith('.jsonl')) continue;
-        const sessionId = file.replace('.jsonl', '');
-        const fp = path.join(dir, file);
-        try {
-          const content = fs.readFileSync(fp, 'utf-8');
-          for (const line of content.split('\n')) {
-            if (!line) continue;
-            try {
-              const ev = JSON.parse(line);
-              if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue;
-              const ts = ev.timestamp ? new Date(ev.timestamp).getTime() : 0;
-              for (const block of ev.message.content) {
-                if (block.type !== 'tool_use') continue;
-                const input = block.input || {};
-                const rawPath = input.file_path ? String(input.file_path) : input.path ? String(input.path) : '';
-                const projPrefix = workspacePath.replace(/\/+$/, '') + '/';
-                const rel = rawPath.startsWith(projPrefix) ? rawPath.slice(projPrefix.length) : rawPath.replace(/^\/+/, '');
-                if (rel === filePath) {
-                  const TOOL_MAP: Record<string, string> = { Read: 'read', Edit: 'edit', Write: 'write', Bash: 'bash', Glob: 'glob', Grep: 'grep' };
-                  const action = TOOL_MAP[block.name];
-                  if (!action) continue;
-                  const editInfo = block.name === 'Edit' ? { oldString: String(input.old_string || ''), newString: String(input.new_string || '') } : undefined;
-                  entries.push({ sessionId, action, toolName: block.name, timestamp: ts, editInfo });
-                }
+    const files = await fs.promises.readdir(projectDir);
+    for (const file of files) {
+      if (!file.endsWith('.jsonl')) continue;
+      const sessionId = file.replace('.jsonl', '');
+      const fp = path.join(projectDir, file);
+      try {
+        const content = await fs.promises.readFile(fp, 'utf-8');
+        for (const line of content.split('\n')) {
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue;
+            const ts = ev.timestamp ? new Date(ev.timestamp).getTime() : 0;
+            for (const block of ev.message.content) {
+              if (block.type !== 'tool_use') continue;
+              const input = block.input || {};
+              const rawPath = input.file_path ? String(input.file_path) : input.path ? String(input.path) : '';
+              const projPrefix = workspacePath.replace(/\/+$/, '') + '/';
+              const rel = rawPath.startsWith(projPrefix) ? rawPath.slice(projPrefix.length) : rawPath.replace(/^\/+/, '');
+              if (rel === filePath) {
+                const TOOL_MAP: Record<string, string> = { Read: 'read', Edit: 'edit', Write: 'write', Bash: 'bash', Glob: 'glob', Grep: 'grep' };
+                const action = TOOL_MAP[block.name];
+                if (!action) continue;
+                const editInfo = block.name === 'Edit' ? { oldString: String(input.old_string || ''), newString: String(input.new_string || '') } : undefined;
+                entries.push({ sessionId, action, toolName: block.name, timestamp: ts, editInfo });
               }
-            } catch {}
-          }
-        } catch {}
-      }
+            }
+          } catch {}
+        }
+      } catch {}
     }
   } catch {}
   entries.sort((a: any, b: any) => a.timestamp - b.timestamp);
@@ -580,13 +591,12 @@ function autoRegisterHooks(port: number) {
     }
 
     const hookUrl = `http://localhost:${port}/hook`;
-    const monetHook = { type: 'command' as const, command: `curl -s -X POST ${hookUrl} -H 'Content-Type: application/json' -d '$HOOK_DATA' > /dev/null 2>&1 || true` };
 
-    // Check if hooks already point to current port
+    // Check if hooks already point to current port (check url, not command)
     const existingHooks = existing.hooks || {};
     const postToolUse = existingHooks.PostToolUse || [];
     const alreadyRegistered = postToolUse.some((entry: any) =>
-      entry.hooks?.some((h: any) => h.command?.includes(`localhost:${port}`))
+      entry.hooks?.some((h: any) => h.url?.includes(`localhost:${port}`))
     );
 
     if (alreadyRegistered) {
@@ -594,23 +604,26 @@ function autoRegisterHooks(port: number) {
       return;
     }
 
-    // Use HTTP hooks (simpler, no shell escaping issues)
-    // timeout: 1s (non-blocking — we only observe, never modify tool behavior)
+    // Clean stale hooks from previous sessions (dead ports) before registering
+    cleanupHooks();
+    // Re-read after cleanup
+    if (fs.existsSync(settingsPath)) {
+      existing = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+    }
+
+    // HTTP hooks — PostToolUse only (no PreToolUse: it blocks tool execution)
+    // Narrow matcher to file-relevant tools only (skip Task, WebSearch, etc.)
     const httpHook = [{ type: 'http', url: hookUrl, timeout: 1 }];
-    const hookEntry = (matcher?: string) => matcher
-      ? [{ matcher, hooks: httpHook }]
-      : [{ hooks: httpHook }];
 
     existing.hooks = {
-      ...existingHooks,
-      PostToolUse: hookEntry('.*'),
-      PreToolUse: hookEntry('Bash|Edit|Write'),  // permission-relevant tools only
+      ...(existing.hooks || {}),
+      PostToolUse: [{ matcher: 'Read|Edit|Write|Bash|Glob|Grep', hooks: httpHook }],
       SessionStart: [{ hooks: httpHook }],
       SessionEnd: [{ hooks: httpHook }],
     };
 
     fs.writeFileSync(settingsPath, JSON.stringify(existing, null, 2));
-    console.log(`[Monet] Hooks auto-registered in ${settingsPath} (port: ${port})`);
+    console.log(`[Monet] Hooks registered in ${settingsPath} (port: ${port})`);
   } catch (err) {
     console.error('[Monet] Failed to auto-register hooks:', err);
   }
