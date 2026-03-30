@@ -2,10 +2,14 @@
   "name": "monet",
   "displayName": "Monet — Neural Map",
   "description": "Real-time visualization of AI coding agent activity. See your codebase as a living neural map.",
-  "version": "0.1.0",
-  "publisher": "studiocrimson",
+  "version": "0.0.1",
+  "publisher": "dc143cdev",
   "license": "MIT",
-  "icon": "../assets/monet_icon.png",
+  "icon": "monet_icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dc143cdev/monet.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

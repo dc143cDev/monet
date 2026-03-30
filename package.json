@@ -1,6 +1,6 @@
 {
   "name": "monet",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "private": true,
   "description": "Neural Map — real-time visualization of AI coding agent activity on force-directed code graphs.",
   "workspaces": [
@@ -14,15 +14,15 @@
     "dev": "npm run build && echo '' && echo '\\033[32m✅ Build OK\\033[0m → Cmd+Shift+P: Developer: Reload Window'",
     "watch": "npm run build -w extension -- --watch & npm run watch -w webview",
     "dev:webview": "npm run dev -w webview",
-    "link": "rm -rf \"$HOME/.cursor/extensions/studiocrimson.monet-0.1.0\" && ln -s \"$(pwd)/extension\" \"$HOME/.cursor/extensions/studiocrimson.monet-0.1.0\" && echo '✅ Symlinked → Reload Window to activate'",
-    "unlink": "rm -f \"$HOME/.cursor/extensions/studiocrimson.monet-0.1.0\" && echo '✅ Unlinked'",
+    "link": "rm -rf \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && ln -s \"$(pwd)/extension\" \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && echo '✅ Symlinked → Reload Window to activate'",
+    "unlink": "rm -f \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && echo '✅ Unlinked'",
     "package": "npm run build && cd extension && npx @vscode/vsce package --no-dependencies"
   },
   "author": "dc143c",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/studiocrimson/monet.git"
+    "url": "https://github.com/dc143cdev/monet.git"
   },
   "engines": {
     "node": ">=18.0.0"

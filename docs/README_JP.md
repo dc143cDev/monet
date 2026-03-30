@@ -215,7 +215,7 @@ Gemini CLI、OpenAI Codex等、他のAIエンジンへの対応予定は現在�
 ## 開発
 
 ```bash
-git clone https://github.com/studiocrimson/monet.git
+git clone https://github.com/dc143cdev/monet.git
 cd monet
 npm install
 npm run link        # Cursor extensionsにsymlink作成（初回のみ）
@@ -239,8 +239,8 @@ MIT License.
 
 IssueとPRを歓迎します。
 
-バグ報告 → [GitHub Issues](https://github.com/studiocrimson/monet/issues)
-アイデアと提案 → [Discussions](https://github.com/studiocrimson/monet/discussions)
+バグ報告 → [GitHub Issues](https://github.com/dc143cdev/monet/issues)
+アイデアと提案 → [Discussions](https://github.com/dc143cdev/monet/discussions)
 
 ---
 

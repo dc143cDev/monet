@@ -215,7 +215,7 @@ If you've devised an approach to apply this to other AI engines while maintainin
 ## Development
 
 ```bash
-git clone https://github.com/studiocrimson/monet.git
+git clone https://github.com/dc143cdev/monet.git
 cd monet
 npm install
 npm run link        # Symlink to Cursor extensions (first time only)
@@ -239,8 +239,8 @@ MIT License.
 
 Issues and PRs are welcome.
 
-Bug reports → [GitHub Issues](https://github.com/studiocrimson/monet/issues)
-Ideas and suggestions → [Discussions](https://github.com/studiocrimson/monet/discussions)
+Bug reports → [GitHub Issues](https://github.com/dc143cdev/monet/issues)
+Ideas and suggestions → [Discussions](https://github.com/dc143cdev/monet/discussions)
 
 ---
 
