@@ -9,6 +9,9 @@ webview/dist/
 # Runtime
 .claude/
 
+# Claude Code project instructions (internal, not for distribution)
+CLAUDE.md
+
 # OS
 .DS_Store
 Thumbs.db
