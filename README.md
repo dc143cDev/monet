@@ -1,8 +1,18 @@
-# Monet
+<p align="center">
+  <img src="assets/monet_icon.png" alt="Monet" width="120">
+</p>
 
-**Claude Code only** | VSCode / Cursor Extension
+<h1 align="center">Monet</h1>
 
-**[한국어](docs/README_KR.md)** | **[日本語](docs/README_JP.md)**
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.0.1--beta-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Claude_Code-only-orange" alt="Claude Code only">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+</p>
+
+<p align="center">
+  <strong><a href="docs/README_KR.md">한국어</a></strong> | <strong><a href="docs/README_JP.md">日本語</a></strong>
+</p>
 
 > Monet: The Claude Code Interface.
 > A node-graph project file viewer that tracks all Claude Code activity in real time.
