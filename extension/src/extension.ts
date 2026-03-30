@@ -81,6 +81,8 @@ function showNeuralMap(context: vscode.ExtensionContext) {
     return;
   }
 
+  const iconUri = vscode.Uri.joinPath(context.extensionUri, 'monet_icon.png');
+
   currentPanel = vscode.window.createWebviewPanel(
     'monetNeuralMap',
     'Monet — Neural Map',
@@ -93,6 +95,11 @@ function showNeuralMap(context: vscode.ExtensionContext) {
       ],
     }
   );
+
+  currentPanel.iconPath = {
+    light: iconUri,
+    dark: iconUri,
+  };
 
   currentPanel.webview.html = getWebviewHtml(currentPanel.webview, context.extensionUri);
 

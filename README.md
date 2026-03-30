@@ -27,7 +27,7 @@ VSCode Extension, terminal CLI, desktop app — if a Claude is reading or editin
 
 ## Download
 
-> **Marketplace**: [Visual Studio Marketplace](#) <!-- TODO: actual link -->
+> **Marketplace**: [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=studiodc14cc.monet)
 >
 > **Requirements**: VSCode 1.85+ / Cursor / Claude Code installed
 >

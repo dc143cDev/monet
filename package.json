@@ -14,8 +14,8 @@
     "dev": "npm run build && echo '' && echo '\\033[32m✅ Build OK\\033[0m → Cmd+Shift+P: Developer: Reload Window'",
     "watch": "npm run build -w extension -- --watch & npm run watch -w webview",
     "dev:webview": "npm run dev -w webview",
-    "link": "rm -rf \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && ln -s \"$(pwd)/extension\" \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && echo '✅ Symlinked → Reload Window to activate'",
-    "unlink": "rm -f \"$HOME/.cursor/extensions/dc143cdev.monet-0.0.1\" && echo '✅ Unlinked'",
+    "link": "rm -rf \"$HOME/.cursor/extensions/studiodc14cc.monet-0.0.1\" && ln -s \"$(pwd)/extension\" \"$HOME/.cursor/extensions/studiodc14cc.monet-0.0.1\" && echo '✅ Symlinked → Reload Window to activate'",
+    "unlink": "rm -f \"$HOME/.cursor/extensions/studiodc14cc.monet-0.0.1\" && echo '✅ Unlinked'",
     "package": "npm run build && cd extension && npx @vscode/vsce package --no-dependencies"
   },
   "author": "dc143c",

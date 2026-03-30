@@ -27,7 +27,7 @@ VSCode Extension이든, 터미널 CLI이든, 데스크톱 앱이든 — 당신�
 
 ## Download
 
-> **Marketplace**: [Visual Studio Marketplace](#) <!-- TODO: 실제 링크 -->
+> **Marketplace**: [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=studiodc14cc.monet)
 >
 > **요구사항**: VSCode 1.85+ / Cursor / Claude Code가 설치된 환경
 >

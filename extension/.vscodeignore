@@ -3,3 +3,6 @@ tsconfig.json
 esbuild.js
 dist/*.map
 .eslintrc*
+.git/**
+.DS_Store
+node_modules/**

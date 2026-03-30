@@ -27,7 +27,7 @@ VSCode Extension、ターミナルCLI、デスクトップアプリ — あな�
 
 ## ダウンロード
 
-> **Marketplace**: [Visual Studio Marketplace](#) <!-- TODO: 実際のリンク -->
+> **Marketplace**: [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=studiodc14cc.monet)
 >
 > **要件**: VSCode 1.85+ / Cursor / Claude Codeがインストールされた環境
 >
