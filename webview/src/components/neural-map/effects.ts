@@ -248,6 +248,13 @@ function updateNodeVisuals(
       const targetCircleScale = currentDotScale * sprite._baseScale * nodePulse;
       const curCS = sprite.circle.scale.x;
       sprite.circle.scale.set(curCS + (targetCircleScale - curCS) * glowLerp);
+    } else if (sprite._lassoHighlight) {
+      // Keep lasso selection glow visible
+      sprite.glow.visible = true;
+      sprite.glow.tint = 0x3b82f6;
+      sprite.glow.alpha += (0.5 - sprite.glow.alpha) * 0.1;
+      const lassoScale = (sprite.nodeR * 2.5) / (st.sharedTextures?.texSize || 64);
+      sprite.glow.scale.set(lassoScale);
     } else {
       if (sprite.glow.alpha > 0.01) {
         sprite.glow.alpha *= 0.9;

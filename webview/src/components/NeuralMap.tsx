@@ -1027,15 +1027,16 @@ export default function NeuralMap() {
           lassoActiveRef.current = false;
           lassoStartRef.current = null;
           setLassoRect(null);
-          // If nodes were selected, show the lasso context menu
+          _lassoJustCompleted = true; // Prevent click handler from immediately clearing selection
+          // If nodes were selected, keep selection + show context menu on right-click
+          // (don't auto-show menu — let user right-click to trigger it)
           setLassoSelected(prev => {
-            if (prev.size > 0 && e) {
-              const cRect = app.canvas.getBoundingClientRect();
-              setLassoMenu({
-                x: e.clientX - cRect.left,
-                y: e.clientY - cRect.top,
-                nodes: Array.from(prev),
-              });
+            if (prev.size > 0) {
+              // Mark selected sprites for persistent highlight
+              for (const nodeId of prev) {
+                const sprite = st.nodeSprites?.get(nodeId);
+                if (sprite) sprite._lassoHighlight = true;
+              }
             }
             return prev;
           });
@@ -1057,8 +1058,11 @@ export default function NeuralMap() {
       });
 
       // ── Click detection (for empty space click to deselect) ──
+      let _lassoJustCompleted = false;
       app.canvas.addEventListener('click', (e) => {
         if (st._dragStarted) return;
+        // Skip the click event that fires immediately after lasso pointerup
+        if (_lassoJustCompleted) { _lassoJustCompleted = false; return; }
         const cRect = app.canvas.getBoundingClientRect();
         const mx = e.clientX - cRect.left;
         const my = e.clientY - cRect.top;
@@ -1067,8 +1071,17 @@ export default function NeuralMap() {
         if (!node) {
           setSelectedNode(null);
           setContextMenu(null);
+          // Clear lasso selection when clicking empty space (not immediately after lasso)
           setLassoMenu(null);
           setLassoSelected(new Set());
+          // Also clear lasso glow from sprites
+          if (st.nodeSprites) {
+            for (const [, sprite] of st.nodeSprites) {
+              if (sprite._lassoHighlight) {
+                sprite._lassoHighlight = false;
+              }
+            }
+          }
         }
       });
 
@@ -1084,19 +1097,31 @@ export default function NeuralMap() {
         }
       });
 
-      // ── Right-click: context menu ──
+      // ── Right-click: context menu (single node or lasso selection) ──
       app.canvas.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const cRect = app.canvas.getBoundingClientRect();
         const mx = e.clientX - cRect.left;
         const my = e.clientY - cRect.top;
-        const worldPos = world.toLocal({ x: mx, y: my });
-        const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
-        if (node) {
-          setContextMenu({ node, x: mx, y: my });
-        } else {
-          setContextMenu(null);
-        }
+
+        // If lasso selection exists, show lasso context menu
+        setLassoSelected(prev => {
+          if (prev.size > 0) {
+            setLassoMenu({ x: mx, y: my, nodes: Array.from(prev) });
+            setContextMenu(null);
+          } else {
+            // Single node context menu
+            const worldPos = world.toLocal({ x: mx, y: my });
+            const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
+            if (node) {
+              setContextMenu({ node, x: mx, y: my });
+            } else {
+              setContextMenu(null);
+            }
+            setLassoMenu(null);
+          }
+          return prev;
+        });
       });
 
       // ── Keyboard events: Escape to clear lasso, Cmd release cancels lasso ──
@@ -1513,21 +1538,38 @@ export default function NeuralMap() {
         const fhData = fileHistoryCache.get(tooltip.node.id);
         const actionLabels = { read: 'read', edit: 'edited', write: 'wrote', glob: 'scanned', grep: 'searched', persisted: 'saved', commit: 'committed' };
 
-        // Collect all session activities (JSONL or live fallback)
-        const historyEntries = fhData && fhData.length > 0 ? fhData.slice(-12).reverse() : null;
-        const liveActs = !historyEntries ? (() => {
-          const acts = [];
-          const seen = new Set();
-          for (let i = fileActivity.length - 1; i >= 0 && acts.length < 8; i--) {
-            const a = fileActivity[i];
-            if (a.files?.includes(tooltip.node.id) && !seen.has(`${a.sessionId}_${a.action}`)) {
-              seen.add(`${a.sessionId}_${a.action}`);
-              acts.push(a);
+        // Collect all session activities — merge JSONL history + live, sorted newest first
+        const allEntries: Array<{ sessionId: string; action: string; timestamp: number; source: 'jsonl' | 'live' }> = [];
+        // JSONL history
+        if (fhData && fhData.length > 0) {
+          for (const entry of fhData) {
+            allEntries.push({ sessionId: entry.sessionId, action: entry.action, timestamp: entry.timestamp, source: 'jsonl' });
+          }
+        }
+        // Live activity (may have newer entries not yet in JSONL)
+        const seen = new Set<string>();
+        for (let i = fileActivity.length - 1; i >= 0 && seen.size < 12; i--) {
+          const a = fileActivity[i];
+          if (a.files?.includes(tooltip.node.id)) {
+            const key = `${a.sessionId}_${a.action}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              allEntries.push({ sessionId: a.sessionId, action: a.action, timestamp: a.timestamp, source: 'live' });
             }
           }
-          return acts.length > 0 ? acts : null;
-        })() : null;
-        const hasHistory = historyEntries || liveActs;
+        }
+        // Deduplicate by sessionId+action, keep newest
+        const deduped = new Map<string, typeof allEntries[0]>();
+        for (const e of allEntries) {
+          const key = `${e.sessionId}_${e.action}`;
+          const existing = deduped.get(key);
+          if (!existing || e.timestamp > existing.timestamp) deduped.set(key, e);
+        }
+        // Sort newest first, take top 12
+        const historyEntries = Array.from(deduped.values())
+          .sort((a, b) => b.timestamp - a.timestamp)
+          .slice(0, 12);
+        const hasHistory = historyEntries.length > 0;
 
         // Viewport-aware positioning: flip to left if too close to right edge
         const st = stateRef.current;
@@ -1600,11 +1642,11 @@ export default function NeuralMap() {
               )}
             </div>
 
-            {/* Right panel: session activity history */}
+            {/* Right panel: session activity history (merged JSONL + live, newest first) */}
             {hasHistory && (
               <div className="node-tooltip-history-panel">
                 <div className="node-tooltip-history-title">Activity</div>
-                {historyEntries && historyEntries.map((entry, i) => {
+                {historyEntries.map((entry, i) => {
                   const sess = sessions.get(entry.sessionId);
                   const c = sess?.color || workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
                   const name = sess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || `Claude (${entry.sessionId.slice(0, 8)})`;
@@ -1613,18 +1655,6 @@ export default function NeuralMap() {
                       <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
                       <span className="node-tooltip-session-name">{name}</span>
                       <span className="node-tooltip-session-action">{actionLabels[entry.action] || entry.action}</span>
-                    </div>
-                  );
-                })}
-                {liveActs && liveActs.map((act, i) => {
-                  const actSess = sessions.get(act.sessionId);
-                  const c = actSess?.color || workerColorMap.current?.get(act.taskId || act.sessionId) || '#60a5fa';
-                  const actName = actSess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`;
-                  return (
-                    <div key={i} className="node-tooltip-session-row">
-                      <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
-                      <span className="node-tooltip-session-name">{actName}</span>
-                      <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
                     </div>
                   );
                 })}

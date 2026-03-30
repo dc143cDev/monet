@@ -401,7 +401,7 @@ export default function SessionCards() {
                       return (
                         <span key={agent.id} className={`session-subagent-badge ${subIsActive ? 'sub-active' : 'sub-ended'}`}>
                           <span className={`sub-status-dot ${subIsActive ? 'dot-active' : 'dot-ended'}`} />
-                          {(agent as any).agentType || shortModel(agent.model) || 'sub'} {shortModel(agent.model) ? `· ${shortModel(agent.model)}` : ''} ({agent.toolCount})
+                          {(agent as any).agentType || shortModel(agent.model) || 'Agent'} {(agent as any).agentType && shortModel(agent.model) ? `· ${shortModel(agent.model)}` : ''} ({agent.toolCount})
                           {lastActTime && <span className="sub-last-activity">{lastActTime}</span>}
                         </span>
                       );
