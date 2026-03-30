@@ -403,38 +403,54 @@ export default function NeuralMap() {
 
           // Add to simulation
           st.nodes.push(newNode);
+          // Update nodeIndex immediately so drag and Worker lookups work
+          st._nodeIndex?.set(newNode.id, st.nodes.length - 1);
+          // Update nodeById cache so traveling particles can find this node
+          if (st._nodeById) st._nodeById.set(newNode.id, newNode);
           if (st.nodeLayer) addNodeSprite(st, newNode, st.nodeLayer);
 
-          // Start invisible, fade in
+          // Start partially visible (0.3) so node is immediately noticeable, then fade to 1
           const newSprite = st.nodeSprites.get(f);
           if (newSprite) {
-            newSprite.container.alpha = 0;
+            newSprite.container.alpha = 0.3;
             newSprite._fadeIn = Date.now();
+            // Session-color glow burst for 2 seconds
+            newSprite._creationGlow = { color, startTime: Date.now(), duration: 2000 };
           }
 
           // Add directory link to nearest sibling
+          const newLinks = [];
           if (siblings.length > 0) {
-            st.links.push({ source: siblings[0].id, target: newNode, _type: 'directory' });
+            const link = { source: siblings[0].id, target: newNode, _type: 'directory' };
+            st.links.push(link);
+            newLinks.push({ source: siblings[0].id, target: newNode.id, _type: 'directory' });
           }
 
-          // Pin existing nodes so only the new node moves, then unpin after settling
-          const pinned = [];
-          for (const n of st.nodes) {
-            if (n !== newNode && n.fx == null) {
-              n.fx = n.x;
-              n.fy = n.y;
-              pinned.push(n);
+          // Delegate physics to Worker or fallback simulation
+          if (st._simWorker) {
+            // Worker mode: Worker handles its own pinning (simulation-worker.ts L178-184)
+            st._simWorker.postMessage({
+              type: 'add-node',
+              node: { id: newNode.id, name: newNode.name, dir: newNode.dir, ext: newNode.ext, size: newNode.size, type: newNode.type, x: newNode.x, y: newNode.y, vx: 0, vy: 0 },
+              links: newLinks,
+            });
+          } else if (st.simulation) {
+            // Fallback mode: pin existing nodes briefly so only new node moves
+            const pinned = [];
+            for (const n of st.nodes) {
+              if (n !== newNode && n.fx == null) {
+                n.fx = n.x;
+                n.fy = n.y;
+                pinned.push(n);
+              }
             }
-          }
-          if (st.simulation) {
             st.simulation.nodes(st.nodes);
             st.simulation.force('link')?.links(st.links);
             st.simulation.alpha(0.15).restart();
+            setTimeout(() => {
+              for (const n of pinned) { n.fx = null; n.fy = null; }
+            }, 500);
           }
-          // Unpin after short settle (30 frames ~ 500ms)
-          setTimeout(() => {
-            for (const n of pinned) { n.fx = null; n.fy = null; }
-          }, 500);
 
           // Entrance ripple for new node — use session color
           ripples.current.push({ nodeId: f, color, startTime: Date.now(), maxRadius: 35 });
@@ -449,6 +465,7 @@ export default function NeuralMap() {
             groups[clusterDir] = { nodes: [newNode], depth: dir ? dir.split('/').length : 0 };
           } else {
             groups[clusterDir].nodes.push(newNode);
+            delete groups[clusterDir]._cachedDominantColor;
           }
           st._clustersDirty = true;
           st._linksDirty = true;
@@ -754,6 +771,11 @@ export default function NeuralMap() {
       // ── Create node sprites ──
       buildNodeSprites(st, graphInput.nodes, nodeLayer);
 
+      // Cache average node radius for trail width calculations
+      let totalR = 0;
+      for (const [, sp] of st.nodeSprites) totalR += sp.nodeR;
+      st._avgNodeRadius = st.nodeSprites.size > 0 ? totalR / st.nodeSprites.size : 8;
+
       // ── Create effect sprite pool (80 sprites: supports ~10 ripples + ~10 particles w/ trails) ──
       const maxEffects = 80;
       for (let i = 0; i < maxEffects; i++) {
@@ -1034,18 +1056,53 @@ export default function NeuralMap() {
           // Node positions: every frame (Sprite property, cheap)
           for (const [, sprite] of st.nodeSprites) {
             sprite.container.position.set(sprite.node.x, sprite.node.y);
+          }
+          // Links + cluster boundaries: throttled unless dragging (drag needs instant feedback)
+          const isDragging = !!st._draggingNode;
+          if (isDragging || tickCount % 5 === 0) {
+            st._linksDirty = true;
+            st._clustersDirty = true;
+          }
+        }
+
+        // FadeIn/FadeOut: always processed regardless of simActive (new nodes need animation even when sim is idle)
+        if (!st._entranceActive) {
+          let hasFadeAnim = false;
+          for (const [, sprite] of st.nodeSprites) {
             // Smooth fade-in for newly inserted nodes
             if (sprite._fadeIn) {
+              hasFadeAnim = true;
               const fadeAge = (Date.now() - sprite._fadeIn) / 600; // 600ms fade
               if (fadeAge >= 1) {
                 sprite.container.alpha = 1;
                 delete sprite._fadeIn;
               } else {
-                sprite.container.alpha = fadeAge * fadeAge; // ease-in quadratic
+                sprite.container.alpha = Math.max(0.3, fadeAge * fadeAge); // ease-in quadratic, min 0.3
+              }
+              // Update position from simulation data (Worker may have moved it)
+              sprite.container.position.set(sprite.node.x, sprite.node.y);
+            }
+            // Creation glow: strong session-color glow for 2 seconds
+            if (sprite._creationGlow) {
+              const elapsed = Date.now() - sprite._creationGlow.startTime;
+              if (elapsed >= sprite._creationGlow.duration) {
+                delete sprite._creationGlow;
+              } else {
+                const glowT = 1 - (elapsed / sprite._creationGlow.duration);
+                const glowSprite = sprite.glow;
+                if (glowSprite) {
+                  glowSprite.visible = true;
+                  glowSprite.alpha = glowT * 0.8;
+                  const scale = 1.5 + glowT * 0.5;
+                  glowSprite.scale.set(scale);
+                  glowSprite.tint = parseInt(sprite._creationGlow.color.replace('#', ''), 16) || 0x00ffcc;
+                }
+                hasFadeAnim = true;
               }
             }
             // Smooth fade-out for deleted nodes
             if (sprite._fadeOut) {
+              hasFadeAnim = true;
               const fadeAge = (Date.now() - sprite._fadeOut) / 400; // 400ms fade
               if (fadeAge >= 1) {
                 sprite.container.visible = false;
@@ -1058,36 +1115,39 @@ export default function NeuralMap() {
               }
             }
           }
-          // Process pending removals
-          if (st._pendingRemovals?.length > 0) {
+          // Mark links dirty during fade animations so links track moving new nodes
+          if (hasFadeAnim) st._linksDirty = true;
+        }
+
+        // Process pending removals
+        if (st._pendingRemovals?.length > 0) {
+          for (const id of st._pendingRemovals) {
+            const sp = st.nodeSprites.get(id);
+            if (sp) {
+              st.nodeLayer?.removeChild(sp.container);
+              sp.container.destroy({ children: true });
+              st.nodeSprites.delete(id);
+            }
+            st.nodes = st.nodes.filter(n => n.id !== id);
+            st.links = st.links.filter(l => {
+              const sid = typeof l.source === 'object' ? l.source.id : l.source;
+              const tid = typeof l.target === 'object' ? l.target.id : l.target;
+              return sid !== id && tid !== id;
+            });
+            st._nodeIndex?.delete(id);
+          }
+          if (st._simWorker) {
+            // Worker mode: notify worker of removals
             for (const id of st._pendingRemovals) {
-              const sp = st.nodeSprites.get(id);
-              if (sp) {
-                st.nodeLayer?.removeChild(sp.container);
-                sp.container.destroy({ children: true });
-                st.nodeSprites.delete(id);
-              }
-              st.nodes = st.nodes.filter(n => n.id !== id);
-              st.links = st.links.filter(l => {
-                const sid = typeof l.source === 'object' ? l.source.id : l.source;
-                const tid = typeof l.target === 'object' ? l.target.id : l.target;
-                return sid !== id && tid !== id;
-              });
+              st._simWorker.postMessage({ type: 'remove-node', nodeId: id });
             }
-            if (st.simulation) {
-              st.simulation.nodes(st.nodes);
-              st.simulation.force('link')?.links(st.links);
-            }
-            st._pendingRemovals = [];
-            st._linksDirty = true;
-            st._clustersDirty = true;
+          } else if (st.simulation) {
+            st.simulation.nodes(st.nodes);
+            st.simulation.force('link')?.links(st.links);
           }
-          // Links + cluster boundaries: throttled unless dragging (drag needs instant feedback)
-          const isDragging = !!st._draggingNode;
-          if (isDragging || tickCount % 5 === 0) {
-            st._linksDirty = true;
-            st._clustersDirty = true;
-          }
+          st._pendingRemovals = [];
+          st._linksDirty = true;
+          st._clustersDirty = true;
         }
 
         // Flush dirty links (entrance, sim, or any other source)

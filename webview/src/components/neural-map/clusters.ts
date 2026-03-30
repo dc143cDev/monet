@@ -50,11 +50,14 @@ export function drawDashedCircle(gfx: any, cx: number, cy: number, radius: numbe
   gfx.stroke({ width: lineWidth, color, alpha });
 }
 
-// ── Get dominant file-type color for a group of nodes ──
+// ── Get dominant file-type color for a group of nodes (cached on group) ──
 
-function getDominantColorLocal(nodes: any[]): string {
+function getDominantColorLocal(group: any): string {
+  if (group._cachedDominantColor) return group._cachedDominantColor;
+  const nodes = group.nodes || group;
+  const nodesArr = Array.isArray(nodes) ? nodes : [];
   const counts: Record<string, number> = {};
-  for (const n of nodes) {
+  for (const n of nodesArr) {
     const c = getNodeColor(n);
     counts[c] = (counts[c] || 0) + 1;
   }
@@ -62,7 +65,31 @@ function getDominantColorLocal(nodes: any[]): string {
   for (const [c, count] of Object.entries(counts)) {
     if (count > maxCount) { maxColor = c; maxCount = count as number; }
   }
+  group._cachedDominantColor = maxColor;
   return maxColor;
+}
+
+/** Compute and cache centroid + maxDist on a group object */
+function getGroupGeo(group: any): { cx: number; cy: number; count: number; maxDist: number } | null {
+  const nodes = group.nodes;
+  let cx = 0, cy = 0, count = 0;
+  for (const n of nodes) {
+    if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
+  }
+  if (count === 0) return null;
+  cx /= count; cy /= count;
+  let maxDist = 0;
+  for (const n of nodes) {
+    if (n.x != null && n.y != null) {
+      const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
+      if (d > maxDist) maxDist = d;
+    }
+  }
+  group._geoCx = cx;
+  group._geoCy = cy;
+  group._geoCount = count;
+  group._geoMaxDist = maxDist;
+  return { cx, cy, count, maxDist };
 }
 
 // ── Cluster boundary drawing ──
@@ -146,24 +173,14 @@ export function updateClusterBoundaries(
 
   for (const [dir, group] of Object.entries(dirGroupMap)) {
     if ((group as any).nodes.length < 2) continue;
-    let cx = 0, cy = 0, count = 0;
-    for (const n of (group as any).nodes) {
-      if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
-    }
-    if (count === 0) continue;
-    cx /= count; cy /= count;
-    let maxDist = 0;
-    for (const n of (group as any).nodes) {
-      if (n.x != null && n.y != null) {
-        const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
-        if (d > maxDist) maxDist = d;
-      }
-    }
+    const geo = getGroupGeo(group as any);
+    if (!geo) continue;
+    const { cx, cy, maxDist } = geo;
     const depth = (group as any).depth || 0;
     const padding = Math.max(15, 30 - depth * 3);
     const r = maxDist + padding;
 
-    const clusterColor = cssColorToHex(ensureContrast(getDominantColorLocal((group as any).nodes)));
+    const clusterColor = cssColorToHex(ensureContrast(getDominantColorLocal(group as any)));
     const screenRadius = r * scale;
     const fadeIn = smoothstep(15, 40, screenRadius);
     const fadeOut = 1 - smoothstep(400, 600, screenRadius);
@@ -193,25 +210,16 @@ export function updateClusterLabels(
 
   for (const [dir, group] of Object.entries(dirGroupMap)) {
     if ((group as any).nodes.length < 2) continue;
-    let cx = 0, cy = 0, count = 0;
-    for (const n of (group as any).nodes) {
-      if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
-    }
-    if (count === 0) continue;
-    cx /= count; cy /= count;
+    // Reuse cached geo from updateClusterBoundaries (same frame)
+    const geo = getGroupGeo(group as any);
+    if (!geo) continue;
+    const { cx, cy, maxDist } = geo;
 
     const labelText = dir === '_root' ? '(root)' : dir.split('/').pop()!;
     usedLabels.add(dir);
 
     const depth = (group as any).depth != null ? (group as any).depth : (dir === '_root' ? 0 : dir.split('/').length - 1);
-    let maxDist2 = 0;
-    for (const n of (group as any).nodes) {
-      if (n.x != null && n.y != null) {
-        const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
-        if (d > maxDist2) maxDist2 = d;
-      }
-    }
-    const ringRadius = maxDist2 + 20;
+    const ringRadius = maxDist + 20;
     const LABEL_FONT_SIZE = 64;
     const targetWorldSize = Math.max(8, ringRadius * 0.12);
     const lblScale = targetWorldSize / LABEL_FONT_SIZE;
@@ -229,7 +237,7 @@ export function updateClusterLabels(
     const isTopLevel = depth === 0 || dir === '_root';
     const clusterFill = isTopLevel
       ? (getCssVar('--graph-cluster-label') || '#a1a1aa')
-      : ensureContrast(getDominantColorLocal((group as any).nodes));
+      : ensureContrast(getDominantColorLocal(group as any));
 
     let lbl = st.clusterLabels.get(dir);
     if (!lbl) {
@@ -291,18 +299,9 @@ export function updateLabelsOnly(st: any) {
   for (const [dir, lbl] of st.clusterLabels) {
     const group = dirGroupMap[dir];
     if (!group || group.nodes.length < 2) continue;
-    let maxDist = 0, cx = 0, cy = 0, count = 0;
-    for (const n of group.nodes) {
-      if (n.x != null && n.y != null) { cx += n.x; cy += n.y; count++; }
-    }
-    if (count === 0) continue;
-    cx /= count; cy /= count;
-    for (const n of group.nodes) {
-      if (n.x != null && n.y != null) {
-        const d = Math.sqrt((n.x - cx) ** 2 + (n.y - cy) ** 2);
-        if (d > maxDist) maxDist = d;
-      }
-    }
+    const geo = getGroupGeo(group);
+    if (!geo) continue;
+    const { maxDist } = geo;
     const ringRadius = maxDist + 20;
     const screenRadius = ringRadius * scale;
     const fadeIn = smoothstep(50, 80, screenRadius);

@@ -175,36 +175,48 @@ export function hexAlpha(intensity: number): string {
     .toString(16).padStart(2, '0');
 }
 
+const _hexCache = new Map<string, number>();
+
 export function cssColorToHex(css: string): number {
   if (!css || typeof css !== 'string') return 0xa1a1aa;
+  const cached = _hexCache.get(css);
+  if (cached !== undefined) return cached;
+
+  let result: number;
   if (css.startsWith('#')) {
     const c = css.slice(1);
     const parsed = parseInt(c.length === 3
       ? c[0]+c[0]+c[1]+c[1]+c[2]+c[2]
       : c, 16);
-    return isNaN(parsed) ? 0xa1a1aa : parsed;
+    result = isNaN(parsed) ? 0xa1a1aa : parsed;
+  } else {
+    const hslMatch = css.match(/hsl\(\s*([\d.]+)\s*,\s*([\d.]+)%?\s*,\s*([\d.]+)%?\s*\)/);
+    if (hslMatch) {
+      const h = parseFloat(hslMatch[1]), s = parseFloat(hslMatch[2]) / 100, l = parseFloat(hslMatch[3]) / 100;
+      const c = (1 - Math.abs(2 * l - 1)) * s;
+      const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+      const m = l - c / 2;
+      let r, g, b;
+      if (h < 60)       { r = c; g = x; b = 0; }
+      else if (h < 120) { r = x; g = c; b = 0; }
+      else if (h < 180) { r = 0; g = c; b = x; }
+      else if (h < 240) { r = 0; g = x; b = c; }
+      else if (h < 300) { r = x; g = 0; b = c; }
+      else              { r = c; g = 0; b = x; }
+      result = ((Math.round((r + m) * 255) << 16) | (Math.round((g + m) * 255) << 8) | Math.round((b + m) * 255));
+    } else {
+      const rgbMatch = css.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/);
+      if (rgbMatch) {
+        result = (parseInt(rgbMatch[1]) << 16) | (parseInt(rgbMatch[2]) << 8) | parseInt(rgbMatch[3]);
+      } else {
+        const bare = parseInt(css, 16);
+        result = isNaN(bare) ? 0xa1a1aa : bare;
+      }
+    }
   }
-  const hslMatch = css.match(/hsl\(\s*([\d.]+)\s*,\s*([\d.]+)%?\s*,\s*([\d.]+)%?\s*\)/);
-  if (hslMatch) {
-    const h = parseFloat(hslMatch[1]), s = parseFloat(hslMatch[2]) / 100, l = parseFloat(hslMatch[3]) / 100;
-    const c = (1 - Math.abs(2 * l - 1)) * s;
-    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-    const m = l - c / 2;
-    let r, g, b;
-    if (h < 60)       { r = c; g = x; b = 0; }
-    else if (h < 120) { r = x; g = c; b = 0; }
-    else if (h < 180) { r = 0; g = c; b = x; }
-    else if (h < 240) { r = 0; g = x; b = c; }
-    else if (h < 300) { r = x; g = 0; b = c; }
-    else              { r = c; g = 0; b = x; }
-    return ((Math.round((r + m) * 255) << 16) | (Math.round((g + m) * 255) << 8) | Math.round((b + m) * 255));
-  }
-  const rgbMatch = css.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/);
-  if (rgbMatch) {
-    return (parseInt(rgbMatch[1]) << 16) | (parseInt(rgbMatch[2]) << 8) | parseInt(rgbMatch[3]);
-  }
-  const bare = parseInt(css, 16);
-  return isNaN(bare) ? 0xa1a1aa : bare;
+
+  _hexCache.set(css, result);
+  return result;
 }
 
 export function getNodeRadius(node: any, multiplier = 1.0): number {

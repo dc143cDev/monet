@@ -10,6 +10,11 @@ import { useGraph } from '../../stores/useGraph';
 let _hoverAnimating = false;
 export function isHoverAnimating(): boolean { return _hoverAnimating; }
 
+// Dirty set: only iterate nodes that haven't converged yet
+const _hoverDirtyNodes = new Set<string>();
+let _prevHoverId: string | null | undefined = undefined;
+let _prevFocusedSet: Set<string> | undefined = undefined;
+
 // ── Update hover dimming state (smooth lerp) ──
 
 export function updateHoverState(st: any) {
@@ -29,6 +34,26 @@ export function updateHoverState(st: any) {
     if (colonIdx > 0 && focusedSet.has(id.slice(0, colonIdx))) return true;
     return false;
   }
+
+  // Detect state changes that require marking all nodes dirty
+  const focusChanged = focusedSet !== _prevFocusedSet;
+  if (hId !== _prevHoverId || focusChanged) {
+    // State changed — mark all nodes dirty
+    for (const [id] of st.nodeSprites) _hoverDirtyNodes.add(id);
+    _prevHoverId = hId;
+    _prevFocusedSet = focusedSet;
+  }
+
+  // If no dirty nodes, skip heavy iteration
+  if (_hoverDirtyNodes.size === 0) {
+    // Still need to handle link alpha recovery
+    if (!hId && st.linkGfx && Math.abs(1.0 - st.linkGfx.alpha) > 0.005) {
+      st.linkGfx.alpha += (1.0 - st.linkGfx.alpha) * 0.04;
+      needsMore = true;
+    }
+    _hoverAnimating = needsMore;
+    // Still update cluster labels below
+  } else {
 
   // ── Session focus dimming ──
   if (hasFocused && !hId) {
@@ -66,7 +91,9 @@ export function updateHoverState(st: any) {
       }
     }
 
-    for (const [id, sprite] of st.nodeSprites) {
+    for (const id of _hoverDirtyNodes) {
+      const sprite = st.nodeSprites.get(id);
+      if (!sprite) { _hoverDirtyNodes.delete(id); continue; }
       const isSessionNode = sessionNodeIds.has(id);
       const targetAlpha = isSessionNode ? 1.0 : 0.008;
       const diff = targetAlpha - sprite.container.alpha;
@@ -75,6 +102,7 @@ export function updateHoverState(st: any) {
         needsMore = true;
       } else {
         sprite.container.alpha = targetAlpha;
+        _hoverDirtyNodes.delete(id);
       }
       if (isSessionNode && sprite.glow) {
         let glowColor = '#60a5fa';
@@ -102,7 +130,9 @@ export function updateHoverState(st: any) {
     }
     st._clustersDirty = true;
   } else {
-    for (const [id, sprite] of st.nodeSprites) {
+    for (const id of _hoverDirtyNodes) {
+      const sprite = st.nodeSprites.get(id);
+      if (!sprite) { _hoverDirtyNodes.delete(id); continue; }
       let targetAlpha: number;
       if (!hId) {
         targetAlpha = 1.0;
@@ -119,6 +149,7 @@ export function updateHoverState(st: any) {
         needsMore = true;
       } else {
         sprite.container.alpha = targetAlpha;
+        _hoverDirtyNodes.delete(id);
       }
     }
 
@@ -133,6 +164,8 @@ export function updateHoverState(st: any) {
     }
     st._clustersDirty = true;
   }
+
+  } // end dirty-set gate
 
   // Highlight cluster labels
   if (st.clusterLabels) {

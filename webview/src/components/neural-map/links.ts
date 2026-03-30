@@ -33,12 +33,25 @@ export function drawLinks(st: any) {
     st._nodeById = nodeById;
   }
 
+  // Viewport culling bounds
+  const vpPad = 50;
+  const vpLeft = -((st.world?.position?.x || 0)) / scale - vpPad;
+  const vpTop = -((st.world?.position?.y || 0)) / scale - vpPad;
+  const vpRight = vpLeft + (st.width || 800) / scale + vpPad * 2;
+  const vpBottom = vpTop + (st.height || 600) / scale + vpPad * 2;
+
   for (const link of st.links) {
     if (link._type === 'directory' && !showDirEdges) continue;
     if (link._type === 'import' && showDirEdges) continue;
     const s = typeof link.source === 'object' ? link.source : nodeById.get(link.source);
     const t = typeof link.target === 'object' ? link.target : nodeById.get(link.target);
     if (!s || !t || s.x == null || t.x == null) continue;
+
+    // Viewport culling: skip links where both endpoints are outside the same edge
+    const sx = s.x, sy = s.y, tx = t.x, ty = t.y;
+    const bothOutside = (sx < vpLeft && tx < vpLeft) || (sx > vpRight && tx > vpRight) ||
+                        (sy < vpTop && ty < vpTop) || (sy > vpBottom && ty > vpBottom);
+    if (bothOutside) continue;
 
     const sid = s.id || link.source;
     const tid = t.id || link.target;

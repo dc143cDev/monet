@@ -68,6 +68,62 @@ function updateNodeVisuals(
   const vpRight = vpLeft + st.width / scale + vpPad * 2;
   const vpBottom = vpTop + st.height / scale + vpPad * 2;
 
+  // Pre-build breatheMap: Map<nodeId, {color, isThinking, period}> — O(sessions) once
+  const breatheMap = new Map<string, { color: string; isThinking: boolean; period: number }>();
+  {
+    const wlf = st._workerLastFileRef?.current;
+    const wcm = st._workerColorMapRef?.current;
+    if (wlf && wcm) {
+      const sessionsMap = storeState.sessions;
+      const heartbeats = storeState.workerHeartbeat || {};
+      const thinkingWorkers = storeState.thinkingWorkers || {};
+      // Session-based breathing
+      if (sessionsMap?.size > 0) {
+        for (const [sId, session] of sessionsMap) {
+          if (!(session as any).isActive) continue;
+          const lastHB = heartbeats[sId] || 0;
+          const isAlive = (now - lastHB) < 8000;
+          const isThinking = !!thinkingWorkers[sId];
+          if (!isAlive && !isThinking) continue;
+          const nodeId = wlf.get(sId);
+          if (nodeId && !breatheMap.has(nodeId)) {
+            breatheMap.set(nodeId, {
+              color: wcm.get(sId) || (session as any).color || '#60a5fa',
+              isThinking,
+              period: isThinking ? 1200 : 2000,
+            });
+          }
+        }
+      }
+      // Task-based breathing (legacy)
+      const taskStore = storeState.tasks || {};
+      for (const [wId, task] of Object.entries(taskStore)) {
+        if ((task as any).state !== 'running') continue;
+        const lastHB = heartbeats[wId] || 0;
+        const isAlive = (now - lastHB) < 5000;
+        const isThinking = !!thinkingWorkers[wId];
+        if (!isAlive && !isThinking) continue;
+        // Assign root node for workers without a last-file
+        if (!wlf.has(wId) && st.nodeSprites && st.nodeSprites.size > 0) {
+          let rootNode: string | null = null;
+          for (const [nid, sp] of st.nodeSprites) {
+            if (!sp.node.dir || sp.node.dir === '_root' || !sp.node.dir.includes('/')) { rootNode = nid; break; }
+          }
+          if (!rootNode) rootNode = st.nodeSprites.keys().next().value;
+          if (rootNode) wlf.set(wId, rootNode);
+        }
+        const nodeId = wlf.get(wId);
+        if (nodeId && !breatheMap.has(nodeId)) {
+          breatheMap.set(nodeId, {
+            color: wcm.get(wId) || '#60a5fa',
+            isThinking,
+            period: isThinking ? 1200 : 2000,
+          });
+        }
+      }
+    }
+  }
+
   for (const [id, sprite] of st.nodeSprites) {
     const node = sprite.node;
     if (node.x == null || node.y == null) continue;
@@ -126,62 +182,16 @@ function updateNodeVisuals(
       if (activity.rivalSeverity) rivalSeverity = activity.rivalSeverity;
     }
 
-    // Continuous activity breathing
+    // Continuous activity breathing (O(1) lookup via breatheMap)
     if (glowIntensity <= 0.1) {
-      const wlf = st._workerLastFileRef?.current;
-      const wcm = st._workerColorMapRef?.current;
-      const heartbeats = storeState.workerHeartbeat || {};
-      const thinkingWorkers = storeState.thinkingWorkers || {};
-      const taskStore = storeState.tasks || {};
-      const sessionsMap = storeState.sessions;
-
-      if (wlf && wcm) {
-        if (sessionsMap?.size > 0) {
-          for (const [sId, session] of sessionsMap) {
-            if (!(session as any).isActive) continue;
-            const lastHB = heartbeats[sId] || 0;
-            const isAlive = (now - lastHB) < 8000;
-            const isThinking = thinkingWorkers[sId];
-            if (!isAlive && !isThinking) continue;
-            if (wlf.get(sId) === node.id) {
-              const nodePhase = simpleHash(node.id);
-              const period = isThinking ? 1200 : 2000;
-              const raw = organicBreathe(now, period, nodePhase);
-              const min = isThinking ? 0.35 : 0.25;
-              const max = isThinking ? 0.85 : 0.65;
-              glowIntensity = min + raw * (max - min);
-              glowColor = wcm.get(sId) || (session as any).color || '#60a5fa';
-              break;
-            }
-          }
-        }
-        if (glowIntensity <= 0.1) {
-          for (const [wId, task] of Object.entries(taskStore)) {
-            if ((task as any).state !== 'running') continue;
-            const lastHB = heartbeats[wId] || 0;
-            const isAlive = (now - lastHB) < 5000;
-            const isThinking = thinkingWorkers[wId];
-            if (!isAlive && !isThinking) continue;
-            if (!wlf.has(wId) && st.nodeSprites && st.nodeSprites.size > 0) {
-              let rootNode: string | null = null;
-              for (const [nid, sp] of st.nodeSprites) {
-                if (!sp.node.dir || sp.node.dir === '_root' || !sp.node.dir.includes('/')) { rootNode = nid; break; }
-              }
-              if (!rootNode) rootNode = st.nodeSprites.keys().next().value;
-              if (rootNode) wlf.set(wId, rootNode);
-            }
-            if (wlf.get(wId) === node.id) {
-              const nodePhase = simpleHash(node.id);
-              const period = isThinking ? 1200 : 2000;
-              const raw = organicBreathe(now, period, nodePhase);
-              const min = isThinking ? 0.35 : 0.25;
-              const max = isThinking ? 0.85 : 0.65;
-              glowIntensity = min + raw * (max - min);
-              glowColor = wcm.get(wId) || '#60a5fa';
-              break;
-            }
-          }
-        }
+      const breatheInfo = breatheMap.get(node.id);
+      if (breatheInfo) {
+        const nodePhase = simpleHash(node.id);
+        const raw = organicBreathe(now, breatheInfo.period, nodePhase);
+        const min = breatheInfo.isThinking ? 0.35 : 0.25;
+        const max = breatheInfo.isThinking ? 0.85 : 0.65;
+        glowIntensity = min + raw * (max - min);
+        glowColor = breatheInfo.color;
       }
     }
 
@@ -365,16 +375,17 @@ function updateRipplesAndParticles(st: any, now: number, scale: number, rippleLi
     s.alpha = alpha * 0.5;
   }
 
-  // Traveling particles
-  const nodeMap: Record<string, any> = {};
-  for (const n of st.nodes) {
-    if (n.x != null) nodeMap[n.id] = n;
+  // Traveling particles — reuse _nodeById cache from links.ts
+  const nodeById: Map<string, any> = st._nodeById || new Map();
+  if (nodeById.size === 0) {
+    for (const n of st.nodes) nodeById.set(n.id, n);
+    st._nodeById = nodeById;
   }
   for (const p of particleList) {
     const age = (now - p.startTime) / p.duration;
     if (age > 1) continue;
-    const fromNode = nodeMap[p.fromId], toNode = nodeMap[p.toId];
-    if (!fromNode || !toNode) continue;
+    const fromNode = nodeById.get(p.fromId), toNode = nodeById.get(p.toId);
+    if (!fromNode || !toNode || fromNode.x == null || toNode.x == null) continue;
 
     const px = fromNode.x + (toNode.x - fromNode.x) * age;
     const py = fromNode.y + (toNode.y - fromNode.y) * age;
@@ -416,6 +427,9 @@ function updateRipplesAndParticles(st: any, now: number, scale: number, rippleLi
 
 // ── Worker trail lines ──
 
+// Trail particle state: persists across frames, keyed by taskId
+const _trailParticleState: Map<string, { t: number[] }> = new Map();
+
 function updateTrails(
   st: any, now: number, scale: number, storeState: any,
   hasFocusedSessions: boolean, focusedSet: Set<string> | undefined
@@ -427,16 +441,27 @@ function updateTrails(
   const tasks = storeState.tasks || {};
   const heartbeats = storeState.workerHeartbeat || {};
   const focTeamId = storeState.focusedTeam;
+  const avgNodeRadius = st._avgNodeRadius || 8;
+  const texSize = st.sharedTextures?.texSize || 64;
+
+  // Reserve the back portion of effectPool for trail particles (indices 60-79)
+  const TRAIL_POOL_START = 60;
+  let trailPoolIdx = TRAIL_POOL_START;
+  const poolLen = st.effectPool?.length || 0;
+
+  // dt for particle advancement (~16ms at 60fps)
+  const dt = 1 / 60;
 
   for (const [taskId, trail] of trails) {
-    if ((trail as any[]).length < 2) continue;
+    const entries = trail as any[];
+    if (entries.length < 2) continue;
     const taskState = tasks[taskId]?.state;
     if (taskState === 'completed') continue;
 
     const sessionId = taskId.includes(':') ? taskId.split(':')[0] : taskId;
     const colorStr = wcm?.get(taskId) || wcm?.get(sessionId) || '#60a5fa';
     const color = cssColorToHex(colorStr);
-    const segCount = (trail as any[]).length - 1;
+    const segCount = entries.length - 1;
 
     const lastHB = heartbeats[taskId] || 0;
     const sessionInfo = storeState.sessions?.get?.(sessionId);
@@ -450,52 +475,202 @@ function updateTrails(
     }
     const focusMult = isFocusedTeam ? 1.0 : 0.03;
 
-    for (let i = 0; i < segCount; i++) {
-      const fromEntry = (trail as any[])[i], toEntry = (trail as any[])[i + 1];
-      const fromId = fromEntry.nodeId || fromEntry;
-      const toId = toEntry.nodeId || toEntry;
-      const fromSprite = st.nodeSprites.get(fromId);
-      const toSprite = st.nodeSprites.get(toId);
-      if (!fromSprite || !toSprite) continue;
-      const fn = fromSprite.node, tn = toSprite.node;
-      if (fn.x == null || tn.x == null) continue;
+    // ── Collect resolved points for this trail ──
+    const pts: { x: number; y: number; alpha: number; addedAt: number }[] = [];
+    for (let i = 0; i <= segCount; i++) {
+      const entry = entries[i];
+      const nodeId = entry.nodeId || entry;
+      const sprite = st.nodeSprites.get(nodeId);
+      if (!sprite) continue;
+      const n = sprite.node;
+      if (n.x == null) continue;
 
-      const addedAt = toEntry.addedAt || 0;
-      const drawProgress = Math.min(1.0, (now - addedAt) / 400);
+      // Time-based alpha decay (item 2)
+      const addedAt = entry.addedAt || 0;
+      const segAge = (now - addedAt) / 1000;
+      const timeFade = Math.max(0, 1 - segAge / 30);
+      const indexRecency = (i + 1) / (segCount + 1);
+      const recency = Math.max(timeFade, indexRecency) * timeFade;
+
+      pts.push({ x: n.x, y: n.y, alpha: recency, addedAt });
+    }
+    if (pts.length < 2) continue;
+
+    // ── Draw Bezier curve in alpha-banded segments (items 1, 2, 3) ──
+    // Split into N bands for alpha variation along the path
+    const BANDS = Math.min(4, pts.length - 1);
+    const bandSize = (pts.length - 1) / BANDS;
+
+    for (let b = 0; b < BANDS; b++) {
+      const bStart = Math.floor(b * bandSize);
+      const bEnd = Math.min(Math.floor((b + 1) * bandSize), pts.length - 1);
+      if (bStart >= bEnd) continue;
+
+      // Average alpha for this band
+      let alphaSum = 0;
+      for (let j = bStart; j <= bEnd; j++) alphaSum += pts[j].alpha;
+      const avgAlpha = alphaSum / (bEnd - bStart + 1);
+
+      const segHash = simpleHash(taskId + b);
+      const breathe = isAlive ? organicBreathe(now, 2500, segHash) * 0.15 : 0;
+      const baseAlpha = 0.15 + avgAlpha * 0.55;
+      const alpha = Math.max(0.05, (baseAlpha + breathe) * focusMult);
+
+      // Draw progress for newest segment in band
+      const newestEntry = pts[bEnd];
+      const drawProgress = Math.min(1.0, (now - (newestEntry.addedAt || 0)) / 400);
       if (drawProgress <= 0) continue;
 
-      const recency = (i + 1) / segCount;
-      const segHash = simpleHash(fromId + toId);
-      const breathe = isAlive ? organicBreathe(now, 2500, segHash) * 0.15 : 0;
-      const baseAlpha = 0.15 + recency * 0.55;
-      const alpha = Math.max(0.05, (baseAlpha + breathe) * focusMult);
-      const rawWidth = 1.5 + recency * 2.0;
+      // Width: node-proportional + zoom-adaptive (item 1)
+      const rawWidth = 1.5 + avgAlpha * 2.0;
       const scaledWidth = rawWidth / Math.max(scale, 0.15);
-      const width = Math.min(scaledWidth, rawWidth * 5);
-      const glowWidth = Math.min((rawWidth + 2) / Math.max(scale, 0.15), (rawWidth + 2) * 5);
+      const coreWidth = Math.min(scaledWidth, avgNodeRadius * 0.35 / Math.max(scale, 0.15));
+      const glowMaxWidth = avgNodeRadius * 0.85 / Math.max(scale, 0.15);
+      const glowWidth = Math.min(coreWidth * 2.5, glowMaxWidth);
 
-      const fullDx = tn.x - fn.x, fullDy = tn.y - fn.y;
-      const endX = fn.x + fullDx * drawProgress;
-      const endY = fn.y + fullDy * drawProgress;
+      // Build sub-path points for this band
+      const subPts = [];
+      for (let j = bStart; j <= bEnd; j++) subPts.push(pts[j]);
+      // Apply drawProgress to the last point
+      if (drawProgress < 1 && subPts.length >= 2) {
+        const last = subPts[subPts.length - 1];
+        const prev = subPts[subPts.length - 2];
+        subPts[subPts.length - 1] = {
+          ...last,
+          x: prev.x + (last.x - prev.x) * drawProgress,
+          y: prev.y + (last.y - prev.y) * drawProgress,
+        };
+      }
 
-      st.trailGfx.moveTo(fn.x, fn.y);
-      st.trailGfx.lineTo(endX, endY);
-      st.trailGfx.stroke({ width: glowWidth, color, alpha: alpha * 0.2 });
-      st.trailGfx.moveTo(fn.x, fn.y);
-      st.trailGfx.lineTo(endX, endY);
-      st.trailGfx.stroke({ width, color, alpha });
+      // Quadratic Bezier path through midpoints (item 3)
+      // 2-pass: glow then core
+      for (let pass = 0; pass < 2; pass++) {
+        const w = pass === 0 ? glowWidth : coreWidth;
+        const a = pass === 0 ? alpha * 0.2 : alpha;
+
+        if (subPts.length === 2) {
+          // Simple line for 2 points
+          st.trailGfx.moveTo(subPts[0].x, subPts[0].y);
+          st.trailGfx.lineTo(subPts[1].x, subPts[1].y);
+        } else {
+          // Bezier: move to first point, line to first midpoint,
+          // then quadraticCurveTo through each node position to next midpoint
+          st.trailGfx.moveTo(subPts[0].x, subPts[0].y);
+          const mid0x = (subPts[0].x + subPts[1].x) * 0.5;
+          const mid0y = (subPts[0].y + subPts[1].y) * 0.5;
+          st.trailGfx.lineTo(mid0x, mid0y);
+          for (let j = 1; j < subPts.length - 1; j++) {
+            const cpx = subPts[j].x, cpy = subPts[j].y;
+            const midx = (subPts[j].x + subPts[j + 1].x) * 0.5;
+            const midy = (subPts[j].y + subPts[j + 1].y) * 0.5;
+            st.trailGfx.quadraticCurveTo(cpx, cpy, midx, midy);
+          }
+          // Line to last point
+          const last = subPts[subPts.length - 1];
+          st.trailGfx.lineTo(last.x, last.y);
+        }
+        st.trailGfx.stroke({ width: w, color, alpha: a });
+      }
     }
 
-    // Head node marker
-    const headEntry = (trail as any[])[(trail as any[]).length - 1];
+    // ── Head arrow (item 5) ──
+    if (pts.length >= 2 && isFocusedTeam) {
+      const tail = pts[pts.length - 2];
+      const head = pts[pts.length - 1];
+      const dx = head.x - tail.x;
+      const dy = head.y - tail.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 1) {
+        const angle = Math.atan2(dy, dx);
+        const headSpriteRef = st.nodeSprites.get(
+          (entries[entries.length - 1].nodeId || entries[entries.length - 1])
+        );
+        const headR = headSpriteRef?.nodeR || avgNodeRadius;
+        const arrowSize = Math.max(3, headR * 0.6) / Math.max(scale, 0.15);
+        // Position arrow just outside the head node radius
+        const offset = (headR + 2) / Math.max(scale, 0.15);
+        const arrowX = head.x - Math.cos(angle) * offset;
+        const arrowY = head.y - Math.sin(angle) * offset;
+
+        st.trailGfx.poly([
+          arrowX + Math.cos(angle) * arrowSize,
+          arrowY + Math.sin(angle) * arrowSize,
+          arrowX + Math.cos(angle + 2.4) * arrowSize * 0.6,
+          arrowY + Math.sin(angle + 2.4) * arrowSize * 0.6,
+          arrowX + Math.cos(angle - 2.4) * arrowSize * 0.6,
+          arrowY + Math.sin(angle - 2.4) * arrowSize * 0.6,
+        ]);
+        st.trailGfx.fill({ color, alpha: focusMult * 0.5 });
+      }
+    }
+
+    // ── Trail particles flowing along the path (item 4) ──
+    if (st.effectPool && pts.length >= 2 && isFocusedTeam && isAlive) {
+      const PARTICLES_PER_TRAIL = 3;
+      // Init or retrieve particle t-values for this trail
+      let pState = _trailParticleState.get(taskId);
+      if (!pState || pState.t.length !== PARTICLES_PER_TRAIL) {
+        pState = { t: [] };
+        for (let p = 0; p < PARTICLES_PER_TRAIL; p++) {
+          pState.t.push(p / PARTICLES_PER_TRAIL); // evenly spaced
+        }
+        _trailParticleState.set(taskId, pState);
+      }
+
+      // Precompute cumulative path lengths
+      const cumLen = [0];
+      for (let j = 1; j < pts.length; j++) {
+        const pdx = pts[j].x - pts[j - 1].x;
+        const pdy = pts[j].y - pts[j - 1].y;
+        cumLen.push(cumLen[j - 1] + Math.sqrt(pdx * pdx + pdy * pdy));
+      }
+      const totalLen = cumLen[pts.length - 1];
+      if (totalLen > 1) {
+        for (let p = 0; p < PARTICLES_PER_TRAIL; p++) {
+          // Advance t
+          pState.t[p] += 0.3 * dt; // 0.3/sec
+          if (pState.t[p] > 1) pState.t[p] -= 1;
+          const t = pState.t[p];
+          const targetDist = t * totalLen;
+
+          // Find segment
+          let segIdx = 0;
+          for (let j = 1; j < pts.length; j++) {
+            if (cumLen[j] >= targetDist) { segIdx = j - 1; break; }
+            if (j === pts.length - 1) segIdx = j - 1;
+          }
+          const segLen = cumLen[segIdx + 1] - cumLen[segIdx];
+          const localT = segLen > 0 ? (targetDist - cumLen[segIdx]) / segLen : 0;
+          const px = pts[segIdx].x + (pts[segIdx + 1].x - pts[segIdx].x) * localT;
+          const py = pts[segIdx].y + (pts[segIdx + 1].y - pts[segIdx].y) * localT;
+
+          if (trailPoolIdx >= poolLen) break;
+          const s = st.effectPool[trailPoolIdx++];
+          s.visible = true;
+          s.position.set(px, py);
+          const particleSize = Math.max(2, avgNodeRadius * 0.2);
+          s.scale.set(particleSize * 2 / texSize / Math.max(scale, 0.15));
+          s.tint = color;
+          s.alpha = 0.7 * focusMult;
+        }
+      }
+    }
+
+    // Head node glow marker
+    const headEntry = entries[entries.length - 1];
     const headNodeId = headEntry?.nodeId || headEntry;
     const headSprite = st.nodeSprites.get(headNodeId);
     if (headSprite && isAlive && isFocusedTeam && headSprite.glow) {
       headSprite.glow.visible = true;
       headSprite.glow.tint = color;
       headSprite.glow.alpha = Math.max(headSprite.glow.alpha, 0.4);
-      const headGlowScale = (headSprite.nodeR * 3 + 25) / (st.sharedTextures?.texSize || 64);
+      const headGlowScale = (headSprite.nodeR * 3 + 25) / texSize;
       headSprite.glow.scale.set(headGlowScale);
     }
+  }
+
+  // Clean up particle state for trails that no longer exist
+  for (const key of _trailParticleState.keys()) {
+    if (!trails.has(key)) _trailParticleState.delete(key);
   }
 }
