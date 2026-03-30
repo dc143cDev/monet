@@ -473,6 +473,40 @@ body {
   background: rgba(255, 255, 255, 0.1);
 }
 
+/* Hidden session overlay toggle */
+.session-hide-btn {
+  background: none;
+  border: none;
+  color: var(--text-muted, #71717a);
+  cursor: pointer;
+  padding: 1px 2px;
+  line-height: 1;
+  border-radius: 3px;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  display: flex;
+  align-items: center;
+}
+.session-card:hover .session-hide-btn {
+  opacity: 1;
+}
+.session-hide-btn:hover {
+  color: var(--text-primary, #f4f4f5);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Hidden session: dimmed card with strikethrough name */
+.session-card.session-hidden {
+  opacity: 0.4;
+}
+.session-card.session-hidden .session-name {
+  text-decoration: line-through;
+}
+.session-card.session-hidden .session-hide-btn {
+  opacity: 1;
+  color: var(--text-primary, #a1a1aa);
+}
+
 /* Sub-agent status dot */
 .sub-status-dot {
   display: inline-block;
@@ -646,6 +680,24 @@ body {
 }
 
 /* File content preview */
+.node-tooltip-preview-status {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 8px;
+  font-size: 9.5px;
+  color: rgba(255, 255, 255, 0.35);
+  text-align: center;
+  font-style: italic;
+}
+.node-tooltip-preview-status.node-tooltip-loading {
+  color: rgba(255, 255, 255, 0.25);
+}
+@keyframes tooltip-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.5; }
+}
+.node-tooltip-loading {
+  animation: tooltip-pulse 1.5s ease-in-out infinite;
+}
 .node-tooltip-preview {
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   max-height: 180px;

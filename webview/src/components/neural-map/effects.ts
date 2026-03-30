@@ -22,6 +22,7 @@ export function updateFrame(st: any) {
   const storeState = st._storeSnapshot || useGraph.getState();
   const focusedSet: Set<string> | undefined = storeState.focusedSessions;
   const hasFocusedSessions = focusedSet && focusedSet.size > 0;
+  const hiddenSet: Set<string> | undefined = storeState.hiddenSessions;
   const showDirEdges = st.importEdgeCount === 0;
   const activeMap = st._activeNodesRef?.current;
   const dirGroupMap = st._dirGroupsRef?.current || {};
@@ -39,7 +40,7 @@ export function updateFrame(st: any) {
   }
 
   // ── Update node positions + visuals (Hot/Cold split) ──
-  updateNodeVisuals(st, now, scale, storeState, activeMap, hId, hasFocusedSessions, focusedSet);
+  updateNodeVisuals(st, now, scale, storeState, activeMap, hId, hasFocusedSessions, focusedSet, hiddenSet);
 
   // ── Cluster boundaries + labels ──
   updateClusterBoundaries(st, scale, storeState, hId, dirGroupMap);
@@ -57,7 +58,8 @@ export function updateFrame(st: any) {
 function updateNodeVisuals(
   st: any, now: number, scale: number, storeState: any,
   activeMap: any, hId: string | null,
-  hasFocusedSessions: boolean, focusedSet: Set<string> | undefined
+  hasFocusedSessions: boolean, focusedSet: Set<string> | undefined,
+  hiddenSet?: Set<string>
 ) {
   const _coldThrottle = (st._frameCount = (st._frameCount || 0) + 1) % 6 === 0;
 
@@ -128,7 +130,12 @@ function updateNodeVisuals(
     const node = sprite.node;
     if (node.x == null || node.y == null) continue;
 
-    const activity = activeMap?.get(node.id);
+    let activity = activeMap?.get(node.id);
+    // Skip activity overlay for hidden sessions
+    if (activity && hiddenSet?.size) {
+      const sid = activity.sessionId || (activity.taskId?.includes(':') ? activity.taskId.split(':')[0] : activity.taskId);
+      if (sid && hiddenSet.has(sid)) activity = undefined;
+    }
     const isHot = !!activity || sprite.glow.alpha > 0.01 || sprite._fadeIn || sprite._fadeOut || node.id === hId;
 
     sprite.container.position.set(node.x, node.y);

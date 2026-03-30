@@ -239,12 +239,14 @@ export default function NeuralMap() {
       if (elapsed >= 10000) {
         // Clean up replay session's activeNodes so glows don't persist
         for (const [nodeId, act] of activeNodes.current) {
-          if (act.taskId === sessionId || act.taskName === 'Replay') {
+          if (act.taskId === sessionId || act.sessionId === sessionId || act.taskName === 'Replay') {
             activeNodes.current.delete(nodeId);
           }
         }
         workerTrails.current.delete(sessionId);
         workerLastFile.current.delete(sessionId);
+        // Also clear ripples triggered during replay
+        ripples.current.length = 0;
         useGraph.getState().stopReplay();
         return;
       }
@@ -272,6 +274,7 @@ export default function NeuralMap() {
               intensity: ev.action === 'edit' || ev.action === 'write' ? 1.0 : 0.6,
               timestamp: Date.now(),
               lastSeenAt: Date.now(),
+              sessionId: sessionId,
               taskId: sessionId,
               taskName: 'Replay',
               action: ev.action,
@@ -1237,9 +1240,10 @@ export default function NeuralMap() {
           if (hasFadeAnim) st._linksDirty = true;
         }
 
-        // Process pending removals
+        // Process pending removals (throttled: max 10 per frame to prevent frame drops)
         if (st._pendingRemovals?.length > 0) {
-          for (const id of st._pendingRemovals) {
+          const batch = st._pendingRemovals.splice(0, 10);
+          for (const id of batch) {
             const sp = st.nodeSprites.get(id);
             if (sp) {
               st.nodeLayer?.removeChild(sp.container);
@@ -1255,15 +1259,13 @@ export default function NeuralMap() {
             st._nodeIndex?.delete(id);
           }
           if (st._simWorker) {
-            // Worker mode: notify worker of removals
-            for (const id of st._pendingRemovals) {
+            for (const id of batch) {
               st._simWorker.postMessage({ type: 'remove-node', nodeId: id });
             }
           } else if (st.simulation) {
             st.simulation.nodes(st.nodes);
             st.simulation.force('link')?.links(st.links);
           }
-          st._pendingRemovals = [];
           st._linksDirty = true;
           st._clustersDirty = true;
         }
@@ -1520,14 +1522,26 @@ export default function NeuralMap() {
         })() : null;
         const hasHistory = historyEntries || liveActs;
 
+        // Viewport-aware positioning: flip to left if too close to right edge
+        const st = stateRef.current;
+        const vw = st.width || 800;
+        const vh = st.height || 600;
+        const tooltipW = 320; // estimated tooltip width
+        const tooltipH = 300; // estimated tooltip height
+        const flipX = tooltip.x + tooltipW + 20 > vw;
+        const flipY = tooltip.y + tooltipH > vh;
+        const tx = flipX ? tooltip.x - tooltipW - 12 : tooltip.x;
+        const ty = flipY ? Math.max(8, tooltip.y - tooltipH + 50) : tooltip.y;
+
         return (
           <div className="node-tooltip-wrapper" style={{
             position: 'absolute',
-            left: tooltip.x,
-            top: tooltip.y,
+            left: tx,
+            top: ty,
             pointerEvents: 'none',
             zIndex: 100,
             display: 'flex',
+            flexDirection: flipX ? 'row-reverse' : 'row',
             gap: '6px',
             alignItems: 'flex-start',
           }}>
@@ -1556,20 +1570,26 @@ export default function NeuralMap() {
                 )}
               </div>
               {/* File content preview */}
-              {fcData && (
-                <div className="node-tooltip-preview">
-                  {fcData.content.split('\n').slice(0, 18).map((line, i) => {
-                    const lineNum = i + 1;
-                    const isEdited = fcData.editRanges?.some(r => lineNum >= r.startLine && lineNum <= r.endLine);
-                    return (
-                      <div key={i} className={`tooltip-preview-line ${isEdited ? 'tooltip-line-edited' : ''}`}>
-                        <span className="tooltip-line-num">{lineNum}</span>
-                        <span className="tooltip-line-code">{line || ' '}</span>
-                        {isEdited && <span className="tooltip-line-bar" style={{ background: sessionColor }} />}
-                      </div>
-                    );
-                  })}
-                </div>
+              {fcData ? (
+                fcData.content ? (
+                  <div className="node-tooltip-preview">
+                    {fcData.content.split('\n').slice(0, 18).map((line, i) => {
+                      const lineNum = i + 1;
+                      const isEdited = fcData.editRanges?.some(r => lineNum >= r.startLine && lineNum <= r.endLine);
+                      return (
+                        <div key={i} className={`tooltip-preview-line ${isEdited ? 'tooltip-line-edited' : ''}`}>
+                          <span className="tooltip-line-num">{lineNum}</span>
+                          <span className="tooltip-line-code">{line || ' '}</span>
+                          {isEdited && <span className="tooltip-line-bar" style={{ background: sessionColor }} />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="node-tooltip-preview-status">Binary or unsupported file</div>
+                )
+              ) : (
+                <div className="node-tooltip-preview-status node-tooltip-loading">Loading preview...</div>
               )}
             </div>
 
@@ -1578,9 +1598,9 @@ export default function NeuralMap() {
               <div className="node-tooltip-history-panel">
                 <div className="node-tooltip-history-title">Activity</div>
                 {historyEntries && historyEntries.map((entry, i) => {
-                  const c = workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
                   const sess = sessions.get(entry.sessionId);
-                  const name = sess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || entry.sessionId.slice(0, 8);
+                  const c = sess?.color || workerColorMap.current?.get(entry.sessionId) || '#60a5fa';
+                  const name = sess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || `Claude (${entry.sessionId.slice(0, 8)})`;
                   return (
                     <div key={i} className="node-tooltip-session-row">
                       <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
@@ -1590,12 +1610,13 @@ export default function NeuralMap() {
                   );
                 })}
                 {liveActs && liveActs.map((act, i) => {
-                  const wcm = workerColorMap.current;
-                  const c = wcm?.get(act.taskId || act.sessionId) || act.color || '#60a5fa';
+                  const actSess = sessions.get(act.sessionId);
+                  const c = actSess?.color || workerColorMap.current?.get(act.taskId || act.sessionId) || '#60a5fa';
+                  const actName = actSess?.firstPrompt?.split(/[.\n]/)[0]?.slice(0, 25) || act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`;
                   return (
                     <div key={i} className="node-tooltip-session-row">
                       <span className="node-tooltip-session-dot" style={{ color: c }}>{'\u25cf'}</span>
-                      <span className="node-tooltip-session-name">{act.taskName || `Claude (${(act.sessionId || '').slice(0, 6)})`}</span>
+                      <span className="node-tooltip-session-name">{actName}</span>
                       <span className="node-tooltip-session-action">{actionLabels[act.action] || act.action}</span>
                     </div>
                   );

@@ -105,6 +105,8 @@ export class JsonlWatcher {
       const cutoff = Date.now() - 10 * 60 * 1000; // last 10 minutes
 
       try {
+        // Only scan top-level JSONL files — skip subagents/ directories
+        // (subagent sessions are tracked via their parent session's metadata)
         const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'));
         for (const file of files) {
           const filePath = path.join(dir, file);
@@ -322,9 +324,14 @@ export class JsonlWatcher {
           meta.subAgents.set(agentId, {
             id: agentId,
             model: msg.message.model ? String(msg.message.model) : undefined,
+            agentType: msg.agentType ? String(msg.agentType) : (msg.agent_type ? String(msg.agent_type) : undefined),
             lastActivity: Date.now(),
             toolCount: 0,
           });
+          meta.dirty = true;
+        } else if (!meta.subAgents.get(agentId)!.agentType && (msg.agentType || msg.agent_type)) {
+          // Backfill agentType if discovered later
+          meta.subAgents.get(agentId)!.agentType = String(msg.agentType || msg.agent_type);
           meta.dirty = true;
         }
         // Count tool uses by sub-agent
@@ -604,6 +611,7 @@ export class JsonlWatcher {
               meta.subAgents.set(event.agentId, {
                 id: event.agentId,
                 model: event.message?.model ? String(event.message.model) : undefined,
+                agentType: event.agentType ? String(event.agentType) : (event.agent_type ? String(event.agent_type) : undefined),
                 lastActivity: Date.now(),
                 toolCount: 0,
               });
@@ -613,13 +621,13 @@ export class JsonlWatcher {
         } catch { /* skip malformed */ }
       }
 
-      // Check if session is still active (last line timestamp within 5 minutes)
+      // Check if session is still active (last line timestamp within 2 minutes)
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
           const event = JSON.parse(lines[i]);
           if (event.timestamp) {
             const age = Date.now() - new Date(event.timestamp).getTime();
-            if (age > 5 * 60 * 1000) {
+            if (age > 2 * 60 * 1000) {
               // Stale session — don't register
               this.sessionMeta.delete(sessionId);
               return;
@@ -721,6 +729,19 @@ export class JsonlWatcher {
                 }
               }
             }
+            // Bash/Glob: also try extracting paths from tool_result content
+            if (files.length === 0 && block.content) {
+              const resultStr = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
+              const pathMatches = resultStr.match(/(?:\/[\w._-]+){2,}/g);
+              if (pathMatches) {
+                for (const pm of pathMatches.slice(0, 3)) {
+                  let rel = pm;
+                  if (projPrefix && rel.startsWith(projPrefix)) rel = rel.slice(projPrefix.length);
+                  else if (rel.startsWith('/')) rel = rel.replace(/^\/+/, '');
+                  if (rel && !rel.includes('*') && rel.length > 2) { files.push(rel); break; }
+                }
+              }
+            }
             // Agent/sub-agent: check prompt for file references
             if (files.length === 0 && input.prompt) {
               const prompt = String(input.prompt);
@@ -747,31 +768,40 @@ export class JsonlWatcher {
 
       // Map to fixed 10s timeline
       const TOTAL_MS = 10000;
-      const firstTs = events[0].timestamp;
-      const lastTs = events[events.length - 1].timestamp;
-      const timeSpan = lastTs - firstTs;
 
-      if (timeSpan > 1000) {
-        // Real timestamps available — proportional mapping
-        for (const ev of events) {
-          ev.playbackTime = ((ev.timestamp - firstTs) / timeSpan) * TOTAL_MS;
-        }
-      } else {
-        // Timestamps missing or too close — uniform distribution
+      // For small event counts (< 100), always use uniform distribution.
+      // Proportional mapping causes events to clump at the end when most
+      // activity happens in the final minutes of a long session.
+      if (events.length < 100) {
         const gap = TOTAL_MS / Math.max(1, events.length);
         for (let i = 0; i < events.length; i++) {
-          events[i].playbackTime = i * gap;
+          events[i].playbackTime = Math.min(TOTAL_MS - 100, i * gap);
         }
-      }
-      // Ensure minimum gap between events (50ms) so rapid bursts are visually distinguishable
-      for (let i = 1; i < events.length; i++) {
-        if (events[i].playbackTime - events[i - 1].playbackTime < 50) {
-          events[i].playbackTime = events[i - 1].playbackTime + 50;
+      } else {
+        // Large event sets: proportional mapping with minimum gap
+        const firstTs = events[0].timestamp;
+        const lastTs = events[events.length - 1].timestamp;
+        const timeSpan = lastTs - firstTs;
+        if (timeSpan > 1000) {
+          for (const ev of events) {
+            ev.playbackTime = ((ev.timestamp - firstTs) / timeSpan) * TOTAL_MS;
+          }
+        } else {
+          const gap = TOTAL_MS / Math.max(1, events.length);
+          for (let i = 0; i < events.length; i++) {
+            events[i].playbackTime = i * gap;
+          }
         }
-      }
-      // Clamp to TOTAL_MS
-      for (const ev of events) {
-        ev.playbackTime = Math.min(TOTAL_MS, ev.playbackTime);
+        // Ensure minimum gap between events (50ms) so rapid bursts are visually distinguishable
+        for (let i = 1; i < events.length; i++) {
+          if (events[i].playbackTime - events[i - 1].playbackTime < 50) {
+            events[i].playbackTime = events[i - 1].playbackTime + 50;
+          }
+        }
+        // Clamp to TOTAL_MS
+        for (const ev of events) {
+          ev.playbackTime = Math.min(TOTAL_MS, ev.playbackTime);
+        }
       }
 
       return { sessionId, events, totalDuration: TOTAL_MS };

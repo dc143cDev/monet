@@ -140,6 +140,8 @@ async function startDataSources(sendGraphImmediately = true) {
 
   /** Auto-register a session on first activity (catches pre-existing sessions) */
   function ensureSession(sessionId: string): void {
+    // filesystem/editor are internal watchers, not Claude sessions
+    if (sessionId === 'filesystem' || sessionId === 'editor') return;
     if (knownSessions.has(sessionId)) return;
     knownSessions.add(sessionId);
     postToWebView({ type: 'session-start', data: {
@@ -293,13 +295,21 @@ function handleWebViewMessage(msg: WebToExtMessage, context: vscode.ExtensionCon
 
 function handleFileContentRequest(filePath: string) {
   const workspacePath = getWorkspacePath();
-  console.log('[Monet] file-content request:', filePath, 'workspace:', workspacePath);
   if (!workspacePath || !filePath) return;
   try {
     const fullPath = path.join(workspacePath, filePath);
+    const stat = fs.statSync(fullPath);
+    const ext = path.extname(filePath).replace('.', '');
+
+    // Skip binary/large files — send empty content as signal
+    const binaryExts = new Set(['png','jpg','jpeg','gif','ico','svg','woff','woff2','ttf','eot','mp3','mp4','wav','zip','tar','gz','pdf','exe','dll','so','dylib','wasm','lock']);
+    if (binaryExts.has(ext) || stat.size > 500_000) {
+      postToWebView({ type: 'file-content', data: { filePath, content: '', language: ext, editRanges: [] } });
+      return;
+    }
+
     const raw = fs.readFileSync(fullPath, 'utf-8');
     const content = raw.slice(0, 5000); // first 5KB
-    const ext = path.extname(filePath).replace('.', '');
     // Compute edit ranges from JSONL history
     const editRanges: Array<{ startLine: number; endLine: number; sessionId: string }> = [];
     if (jsonlWatcher) {

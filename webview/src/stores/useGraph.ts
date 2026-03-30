@@ -60,6 +60,7 @@ export interface FileActivity {
 export interface SubAgentInfo {
   id: string;
   model?: string;
+  agentType?: string;          // 'Explore', 'Plan', 'general-purpose', etc.
   lastActivity?: number;
   toolCount: number;
 }
@@ -164,6 +165,9 @@ interface GraphStore {
   tasks: Record<string, any>;
   teams: Record<string, any>;
 
+  // Hidden sessions (activity overlay disabled)
+  hiddenSessions: Set<string>;
+
   // Phase 2
   editConflicts: EditConflict[];
   permissionAlerts: Map<string, PermissionAlert>;
@@ -196,6 +200,7 @@ interface GraphStore {
   setPermissionAlert: (alert: PermissionAlert) => void;
   setFileHistory: (filePath: string, entries: FileHistoryEntry[]) => void;
   setFileContent: (filePath: string, data: { content: string; language: string; editRanges?: Array<{ startLine: number; endLine: number; sessionId: string }> }) => void;
+  toggleHiddenSession: (sessionId: string) => void;
   startReplay: (sessionId: string) => void;
   stopReplay: () => void;
   setReplayData: (data: { sessionId: string; events: ReplayEvent[]; totalDuration: number }) => void;
@@ -219,6 +224,8 @@ export const useGraph = create<GraphStore>((set, get) => ({
   scopeConflicts: {},
   tasks: {},
   teams: {},
+
+  hiddenSessions: new Set(),
 
   editConflicts: [],
   permissionAlerts: new Map(),
@@ -412,6 +419,13 @@ export const useGraph = create<GraphStore>((set, get) => ({
     const cache = new Map(s.fileContentCache);
     cache.set(filePath, data);
     return { fileContentCache: cache };
+  }),
+
+  toggleHiddenSession: (sessionId) => set(s => {
+    const next = new Set(s.hiddenSessions);
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    return { hiddenSessions: next };
   }),
 
   startReplay: (sessionId) => {

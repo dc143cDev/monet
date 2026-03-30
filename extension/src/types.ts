@@ -85,6 +85,7 @@ export interface FileActivity {
 export interface SubAgentInfo {
   id: string;                  // agent_id from hooks or agentId from JSONL
   model?: string;
+  agentType?: string;          // 'Explore', 'Plan', 'general-purpose', etc.
   lastActivity?: number;       // timestamp of last seen activity
   toolCount: number;           // number of tool uses observed
 }
@@ -104,6 +105,7 @@ export interface SessionInfo {
   // Phase 2: token/cost
   tokenUsage?: TokenUsage;
   estimatedCost?: number;      // USD
+}
 
 // ============================================================
 // Node Activity History (for hover card)

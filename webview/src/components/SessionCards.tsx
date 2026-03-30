@@ -177,6 +177,8 @@ export default function SessionCards() {
   const removeFocusedSession = useGraph(s => s.removeFocusedSession);
   const editConflicts = useGraph(s => s.editConflicts);
   const permissionAlerts = useGraph(s => s.permissionAlerts);
+  const hiddenSessions = useGraph(s => s.hiddenSessions);
+  const toggleHiddenSession = useGraph(s => s.toggleHiddenSession);
   const replayState = useGraph(s => s.replayState);
   const startReplay = useGraph(s => s.startReplay);
   const stopReplay = useGraph(s => s.stopReplay);
@@ -257,9 +259,10 @@ export default function SessionCards() {
     return map;
   }, [fileActivity, sessions]);
 
+  const INTERNAL_IDS = new Set(['filesystem', 'editor']);
   const sessionList = useMemo(() => {
     return Array.from(sessions.values())
-      .filter(s => !dismissedSessions.has(s.id) && !subAgentIds.has(s.id))
+      .filter(s => !dismissedSessions.has(s.id) && !subAgentIds.has(s.id) && !INTERNAL_IDS.has(s.id))
       .sort((a, b) => {
         if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
         return b.startedAt - a.startedAt;
@@ -291,16 +294,7 @@ export default function SessionCards() {
     });
   }, [addFocusedSession, removeFocusedSession]);
 
-  // Close expanded card (X button)
-  const handleClose = useCallback((e: React.MouseEvent, id: string) => {
-    e.stopPropagation();
-    setExpandedSessions(prev => {
-      const next = new Set(prev);
-      next.delete(id);
-      removeFocusedSession(id, 'pin');
-      return next;
-    });
-  }, [removeFocusedSession]);
+  // handleClose removed — card click toggles expand/collapse directly
 
   // Horizontal scroll: convert vertical wheel on cards to horizontal scroll
   const handleCardWheel = useCallback((e: React.WheelEvent) => {
@@ -323,11 +317,12 @@ export default function SessionCards() {
           const hasPermission = permissionAlerts.has(session.id);
           const conflictCount = editConflicts.filter(c => c.sessions.includes(session.id)).length;
           const isReplaying = replayState?.active && replayState.sessionId === session.id;
+          const isHidden = hiddenSessions.has(session.id);
 
           return (
             <div
               key={session.id}
-              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''} ${hasPermission ? 'session-permission-waiting' : ''}`}
+              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''} ${hasPermission ? 'session-permission-waiting' : ''} ${isHidden ? 'session-hidden' : ''}`}
               style={{ '--session-color': color } as React.CSSProperties}
               onMouseEnter={() => handleMouseEnter(session.id)}
               onMouseLeave={() => handleMouseLeave(session.id)}
@@ -349,20 +344,24 @@ export default function SessionCards() {
                     <span className="session-model">{shortModel(session.model)}</span>
                   )}
                 </div>
-                <div className="session-header-actions">
-                  {isExpanded ? (
-                    <button className="session-close-btn" onClick={(e) => handleClose(e, session.id)}>{'\u00d7'}</button>
+                <button
+                  className="session-hide-btn"
+                  onClick={(e) => { e.stopPropagation(); toggleHiddenSession(session.id); }}
+                  title={isHidden ? 'Show overlay' : 'Hide overlay'}
+                >
+                  {isHidden ? (
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" width="12" height="12">
+                      <path d="M2 2l12 12"/>
+                      <path d="M6.5 6.5a2 2 0 002.8 2.8"/>
+                      <path d="M1 8s2.5-5 7-5c1 0 1.8.2 2.6.6M15 8s-2.5 5-7 5c-1.3 0-2.4-.4-3.4-1"/>
+                    </svg>
                   ) : (
-                    <span className={`session-status ${session.isActive ? 'active' : 'ended'}`}>
-                      {session.isActive ? (isThinking ? 'thinking' : 'active') : 'ended'}
-                    </span>
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" width="12" height="12">
+                      <path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z"/>
+                      <circle cx="8" cy="8" r="2"/>
+                    </svg>
                   )}
-                  <button
-                    className="session-dismiss-btn"
-                    onClick={(e) => handleDismiss(e, session.id)}
-                    title="Dismiss card"
-                  >{'\u00d7'}</button>
-                </div>
+                </button>
               </div>
 
               {/* Current activity */}
@@ -402,7 +401,7 @@ export default function SessionCards() {
                       return (
                         <span key={agent.id} className={`session-subagent-badge ${subIsActive ? 'sub-active' : 'sub-ended'}`}>
                           <span className={`sub-status-dot ${subIsActive ? 'dot-active' : 'dot-ended'}`} />
-                          {shortModel(agent.model) || 'sub'} ({agent.toolCount})
+                          {(agent as any).agentType || shortModel(agent.model) || 'sub'} {shortModel(agent.model) ? `· ${shortModel(agent.model)}` : ''} ({agent.toolCount})
                           {lastActTime && <span className="sub-last-activity">{lastActTime}</span>}
                         </span>
                       );
