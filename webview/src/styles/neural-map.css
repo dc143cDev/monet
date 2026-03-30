@@ -418,7 +418,9 @@ body {
 
 /* ── Expanded card ── */
 .session-card.session-expanded {
-  width: 260px;
+  min-width: 240px;
+  max-width: 400px;
+  width: auto;
   background: rgba(24, 24, 27, 0.92);
   border-color: transparent;
   box-shadow:
@@ -444,6 +446,57 @@ body {
   background: rgba(255, 255, 255, 0.1);
 }
 
+.session-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.session-dismiss-btn {
+  background: none;
+  border: none;
+  color: var(--text-muted, #52525b);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  border-radius: 3px;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+.session-card:hover .session-dismiss-btn {
+  opacity: 1;
+}
+.session-dismiss-btn:hover {
+  color: var(--text-primary, #f4f4f5);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Sub-agent status dot */
+.sub-status-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  margin-right: 3px;
+  vertical-align: middle;
+}
+.sub-status-dot.dot-active {
+  background: #4ade80;
+}
+.sub-status-dot.dot-ended {
+  background: #52525b;
+}
+.session-subagent-badge.sub-ended {
+  opacity: 0.5;
+}
+.sub-last-activity {
+  margin-left: 3px;
+  opacity: 0.6;
+  font-size: 8px;
+}
+
 /* ── Activity history ── */
 .session-history-container {
   position: relative;
@@ -452,8 +505,9 @@ body {
 }
 
 .session-history-scroll {
-  max-height: 120px;
+  max-height: 300px;
   overflow-y: auto;
+  overflow-x: auto;
   padding: 4px 10px;
   scrollbar-width: thin;
   scrollbar-color: rgba(255,255,255,0.08) transparent;
@@ -502,6 +556,7 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  word-break: break-all;
 }
 
 .session-history-empty {
@@ -651,6 +706,19 @@ body {
   font-size: 10px;
 }
 .node-tooltip-history-panel::-webkit-scrollbar { display: none; }
+
+/* ── Lasso selection ── */
+.lasso-rect {
+  transition: none;
+}
+.lasso-context-menu .lasso-menu-header {
+  padding: 6px 12px 4px;
+  font-size: 10px;
+  font-family: var(--font-mono, monospace);
+  color: var(--text-muted, #71717a);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  margin-bottom: 2px;
+}
 .node-tooltip-history-title {
   color: var(--text-muted, #52525b);
   font-size: 9px;

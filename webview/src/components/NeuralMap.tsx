@@ -33,6 +33,13 @@ export default function NeuralMap() {
   const [tooltip, setTooltip] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
 
+  // Lasso selection state
+  const [lassoRect, setLassoRect] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [lassoSelected, setLassoSelected] = useState<Set<string>>(new Set());
+  const [lassoMenu, setLassoMenu] = useState<{ x: number; y: number; nodes: string[] } | null>(null);
+  const lassoActiveRef = useRef(false);
+  const lassoStartRef = useRef<{ x: number; y: number } | null>(null);
+
   // Activity tracking refs
   const activeNodes = useRef(new Map());
   const workerLastFile = useRef(new Map());
@@ -871,6 +878,14 @@ export default function NeuralMap() {
           }
           hitNode.fx = hitNode.x;
           hitNode.fy = hitNode.y;
+        } else if (e.metaKey || e.ctrlKey) {
+          // Cmd+drag (or Ctrl+drag) → lasso mode
+          lassoActiveRef.current = true;
+          lassoStartRef.current = { x: worldPos.x, y: worldPos.y };
+          setLassoRect({ x1: worldPos.x, y1: worldPos.y, x2: worldPos.x, y2: worldPos.y });
+          setLassoSelected(new Set());
+          setLassoMenu(null);
+          setContextMenu(null);
         } else {
           // Start pan
           isPanning = true;
@@ -902,6 +917,41 @@ export default function NeuralMap() {
           const dragSprite = st.nodeSprites?.get(st._draggingNode.id);
           if (dragSprite) dragSprite.container.position.set(worldPos.x, worldPos.y);
           st._linksDirty = true;
+          return;
+        }
+
+        // Lasso drag
+        if (lassoActiveRef.current && lassoStartRef.current) {
+          const worldPos = world.toLocal({ x: mx, y: my });
+          const x1 = lassoStartRef.current.x;
+          const y1 = lassoStartRef.current.y;
+          const x2 = worldPos.x;
+          const y2 = worldPos.y;
+          setLassoRect({ x1, y1, x2, y2 });
+
+          // Find all nodes within the lasso rectangle
+          const minX = Math.min(x1, x2);
+          const maxX = Math.max(x1, x2);
+          const minY = Math.min(y1, y2);
+          const maxY = Math.max(y1, y2);
+          const selected = new Set<string>();
+          for (const node of st.nodes) {
+            if (node.x >= minX && node.x <= maxX && node.y >= minY && node.y <= maxY) {
+              selected.add(node.id);
+            }
+          }
+          setLassoSelected(selected);
+
+          // Highlight selected nodes via glow
+          if (st.nodeSprites) {
+            for (const [nodeId, sprite] of st.nodeSprites) {
+              if (selected.has(nodeId)) {
+                sprite.glow.visible = true;
+                sprite.glow.alpha = 0.6;
+                sprite.glow.tint = 0x3b82f6;
+              }
+            }
+          }
           return;
         }
 
@@ -962,6 +1012,25 @@ export default function NeuralMap() {
           st._draggingNode = null;
           st._dragStarted = false;
         }
+        // Lasso complete
+        if (lassoActiveRef.current) {
+          lassoActiveRef.current = false;
+          lassoStartRef.current = null;
+          setLassoRect(null);
+          // If nodes were selected, show the lasso context menu
+          setLassoSelected(prev => {
+            if (prev.size > 0 && e) {
+              const cRect = app.canvas.getBoundingClientRect();
+              setLassoMenu({
+                x: e.clientX - cRect.left,
+                y: e.clientY - cRect.top,
+                nodes: Array.from(prev),
+              });
+            }
+            return prev;
+          });
+          return;
+        }
         if (isPanning) {
           isPanning = false;
           st._panActive = false;
@@ -988,6 +1057,8 @@ export default function NeuralMap() {
         if (!node) {
           setSelectedNode(null);
           setContextMenu(null);
+          setLassoMenu(null);
+          setLassoSelected(new Set());
         }
       });
 
@@ -1017,6 +1088,38 @@ export default function NeuralMap() {
           setContextMenu(null);
         }
       });
+
+      // ── Keyboard events: Escape to clear lasso, Cmd release cancels lasso ──
+      const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          // Clear lasso selection and menu
+          lassoActiveRef.current = false;
+          lassoStartRef.current = null;
+          setLassoRect(null);
+          setLassoSelected(new Set());
+          setLassoMenu(null);
+          // Reset glow on all nodes
+          if (st.nodeSprites) {
+            for (const [, sprite] of st.nodeSprites) {
+              // Only reset lasso-glow; organic breathing will re-set if needed
+              sprite.glow.tint = 0xffffff;
+            }
+          }
+        }
+      };
+      const handleKeyUp = (e: KeyboardEvent) => {
+        if (e.key === 'Meta' || e.key === 'Control') {
+          // Cancel in-progress lasso when Cmd/Ctrl is released
+          if (lassoActiveRef.current) {
+            lassoActiveRef.current = false;
+            lassoStartRef.current = null;
+            setLassoRect(null);
+            setLassoSelected(new Set());
+          }
+        }
+      };
+      window.addEventListener('keydown', handleKeyDown);
+      window.addEventListener('keyup', handleKeyUp);
 
       // Bridge mutable refs into stateRef for frame access
       st._activeNodesRef = activeNodes;
@@ -1208,6 +1311,8 @@ export default function NeuralMap() {
     return () => {
       destroyed = true;
       st.destroyed = true;
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
       if (st._visibilityHandler) document.removeEventListener('visibilitychange', st._visibilityHandler);
       if (st._ro) st._ro.disconnect();
       if (st._simWorker) { st._simWorker.terminate(); st._simWorker = null; }
@@ -1560,6 +1665,67 @@ export default function NeuralMap() {
             navigator.clipboard.writeText(contextMenu.node.name);
             setContextMenu(null);
           }}>Copy Filename</button>
+        </div>
+      )}
+
+      {/* Lasso selection rectangle overlay */}
+      {lassoRect && (() => {
+        const st = stateRef.current;
+        const world = st.world;
+        if (!world) return null;
+        // Convert world coordinates to screen coordinates
+        const p1 = world.toGlobal({ x: lassoRect.x1, y: lassoRect.y1 });
+        const p2 = world.toGlobal({ x: lassoRect.x2, y: lassoRect.y2 });
+        const left = Math.min(p1.x, p2.x);
+        const top = Math.min(p1.y, p2.y);
+        const width = Math.abs(p2.x - p1.x);
+        const height = Math.abs(p2.y - p1.y);
+        return (
+          <div className="lasso-rect" style={{
+            position: 'absolute',
+            left, top, width, height,
+            background: 'rgba(59, 130, 246, 0.15)',
+            border: '1px solid rgba(59, 130, 246, 0.5)',
+            borderRadius: 2,
+            pointerEvents: 'none',
+            zIndex: 90,
+          }} />
+        );
+      })()}
+
+      {/* Lasso context menu */}
+      {lassoMenu && (
+        <div className="node-context-menu lasso-context-menu" style={{
+          position: 'absolute',
+          left: lassoMenu.x,
+          top: lassoMenu.y,
+          zIndex: 200,
+        }} onClick={(e) => e.stopPropagation()}>
+          <div className="lasso-menu-header">
+            {lassoMenu.nodes.length} file{lassoMenu.nodes.length > 1 ? 's' : ''} selected
+          </div>
+          <button className="context-menu-item" onClick={() => {
+            navigator.clipboard.writeText(lassoMenu.nodes.join('\n'));
+            setLassoMenu(null);
+            setLassoSelected(new Set());
+          }}>Copy Paths</button>
+          <button className="context-menu-item" onClick={() => {
+            const ctx = lassoMenu.nodes.map(p => `@${p}`).join('\n');
+            navigator.clipboard.writeText(ctx);
+            setLassoMenu(null);
+            setLassoSelected(new Set());
+          }}>Copy as Context</button>
+          <button className="context-menu-item" onClick={() => {
+            for (const path of lassoMenu.nodes) {
+              openFile(path);
+            }
+            setLassoMenu(null);
+            setLassoSelected(new Set());
+          }}>Open All</button>
+          <button className="context-menu-item" onClick={() => {
+            setLassoMenu(null);
+            setLassoSelected(new Set());
+          }}>Cancel</button>
         </div>
       )}
     </div>

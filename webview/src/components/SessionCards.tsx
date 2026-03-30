@@ -182,6 +182,7 @@ export default function SessionCards() {
   const stopReplay = useGraph(s => s.stopReplay);
 
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
+  const [dismissedSessions, setDismissedSessions] = useState<Set<string>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // Force re-render every 2s for elapsed time
@@ -191,12 +192,79 @@ export default function SessionCards() {
     return () => clearInterval(t);
   }, []);
 
-  const sessionList = useMemo(() => {
-    return Array.from(sessions.values()).sort((a, b) => {
-      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-      return b.startedAt - a.startedAt;
+  // Auto-dismiss ended sessions after 10 seconds
+  useEffect(() => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    for (const [id, session] of sessions) {
+      if (!session.isActive && !dismissedSessions.has(id)) {
+        const timer = setTimeout(() => {
+          setDismissedSessions(prev => new Set(prev).add(id));
+        }, 10_000);
+        timers.push(timer);
+      }
+    }
+    return () => timers.forEach(t => clearTimeout(t));
+  }, [sessions, dismissedSessions]);
+
+  // Manual dismiss handler (works for active sessions too)
+  const handleDismiss = useCallback((e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    setDismissedSessions(prev => new Set(prev).add(id));
+    removeFocusedSession(id, 'pin');
+    removeFocusedSession(id, 'hover');
+    setExpandedSessions(prev => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
     });
+  }, [removeFocusedSession]);
+
+  // Collect sub-agent session IDs (xxx:yyy format) to exclude from top-level list
+  // Also collect sub-agent taskIds from fileActivity that aren't in session.subAgents
+  const subAgentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [id] of sessions) {
+      if (id.includes(':')) ids.add(id);
+    }
+    return ids;
   }, [sessions]);
+
+  // Build a map of parent session -> extra sub-agent info from fileActivity
+  const extraSubAgents = useMemo(() => {
+    const map = new Map<string, Map<string, { agentId: string; lastActivity: number; toolCount: number; isActive: boolean }>>();
+    for (const act of fileActivity) {
+      const taskId = act.taskId || act.sessionId;
+      if (!taskId || !taskId.includes(':')) continue;
+      const [parentId, agentId] = taskId.split(':');
+      if (!parentId || !agentId) continue;
+      // Check if parent session exists
+      if (!sessions.has(parentId)) continue;
+      // Check if this sub-agent is already in parent's subAgents
+      const parent = sessions.get(parentId);
+      const alreadyTracked = parent?.subAgents?.some(s => s.id === agentId);
+      if (alreadyTracked) continue;
+
+      if (!map.has(parentId)) map.set(parentId, new Map());
+      const agentMap = map.get(parentId)!;
+      const existing = agentMap.get(agentId);
+      if (existing) {
+        existing.toolCount++;
+        existing.lastActivity = Math.max(existing.lastActivity, act.timestamp);
+      } else {
+        agentMap.set(agentId, { agentId, lastActivity: act.timestamp, toolCount: 1, isActive: true });
+      }
+    }
+    return map;
+  }, [fileActivity, sessions]);
+
+  const sessionList = useMemo(() => {
+    return Array.from(sessions.values())
+      .filter(s => !dismissedSessions.has(s.id) && !subAgentIds.has(s.id))
+      .sort((a, b) => {
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        return b.startedAt - a.startedAt;
+      });
+  }, [sessions, dismissedSessions, subAgentIds]);
 
   // Hover: temporarily add session to focused set
   const handleMouseEnter = useCallback((id: string) => {
@@ -281,13 +349,20 @@ export default function SessionCards() {
                     <span className="session-model">{shortModel(session.model)}</span>
                   )}
                 </div>
-                {isExpanded ? (
-                  <button className="session-close-btn" onClick={(e) => handleClose(e, session.id)}>{'\u00d7'}</button>
-                ) : (
-                  <span className={`session-status ${session.isActive ? 'active' : 'ended'}`}>
-                    {session.isActive ? (isThinking ? 'thinking' : 'active') : 'ended'}
-                  </span>
-                )}
+                <div className="session-header-actions">
+                  {isExpanded ? (
+                    <button className="session-close-btn" onClick={(e) => handleClose(e, session.id)}>{'\u00d7'}</button>
+                  ) : (
+                    <span className={`session-status ${session.isActive ? 'active' : 'ended'}`}>
+                      {session.isActive ? (isThinking ? 'thinking' : 'active') : 'ended'}
+                    </span>
+                  )}
+                  <button
+                    className="session-dismiss-btn"
+                    onClick={(e) => handleDismiss(e, session.id)}
+                    title="Dismiss card"
+                  >{'\u00d7'}</button>
+                </div>
               </div>
 
               {/* Current activity */}
@@ -303,15 +378,38 @@ export default function SessionCards() {
               )}
 
               {/* Sub-agents */}
-              {session.subAgents && session.subAgents.length > 0 && (
-                <div className="session-subagents">
-                  {session.subAgents.map(agent => (
-                    <span key={agent.id} className="session-subagent-badge">
-                      {'\u2442'} {shortModel(agent.model) || 'sub'} ({agent.toolCount})
-                    </span>
-                  ))}
-                </div>
-              )}
+              {(() => {
+                const agents = [...(session.subAgents || [])];
+                // Merge extra sub-agents discovered from fileActivity
+                const extras = extraSubAgents.get(session.id);
+                if (extras) {
+                  for (const [agentId, info] of extras) {
+                    if (!agents.some(a => a.id === agentId)) {
+                      agents.push({ id: agentId, toolCount: info.toolCount, lastActivity: info.lastActivity });
+                    }
+                  }
+                }
+                if (agents.length === 0) return null;
+                return (
+                  <div className="session-subagents">
+                    {agents.map(agent => {
+                      const subSessionId = `${session.id}:${agent.id}`;
+                      const subSession = sessions.get(subSessionId);
+                      const subIsActive = subSession ? subSession.isActive : true;
+                      const lastActTime = agent.lastActivity
+                        ? `${Math.floor((Date.now() - agent.lastActivity) / 1000)}s ago`
+                        : '';
+                      return (
+                        <span key={agent.id} className={`session-subagent-badge ${subIsActive ? 'sub-active' : 'sub-ended'}`}>
+                          <span className={`sub-status-dot ${subIsActive ? 'dot-active' : 'dot-ended'}`} />
+                          {shortModel(agent.model) || 'sub'} ({agent.toolCount})
+                          {lastActTime && <span className="sub-last-activity">{lastActTime}</span>}
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               {/* Edit conflict badge */}
               {conflictCount > 0 && (
@@ -324,13 +422,16 @@ export default function SessionCards() {
               {isExpanded && (
                 <div className="session-history-container">
                   <div className="session-history-scroll">
-                    {getSessionHistory(session.id, fileActivity).slice().reverse().map((act, i) => (
-                      <div key={`${act.timestamp}-${i}`} className="session-history-item">
-                        <span className="session-history-time">{formatTime(act.timestamp)}</span>
-                        <span className="session-history-action">{ACTION_LABELS[act.action] || act.action}</span>
-                        <span className="session-history-file">{act.files[0] || act.toolInput?.slice(0, 30) || ''}</span>
-                      </div>
-                    ))}
+                    {getSessionHistory(session.id, fileActivity).slice().reverse().map((act, i) => {
+                      const filePath = act.files[0] || act.toolInput?.slice(0, 60) || '';
+                      return (
+                        <div key={`${act.timestamp}-${i}`} className="session-history-item" title={filePath}>
+                          <span className="session-history-time">{formatTime(act.timestamp)}</span>
+                          <span className="session-history-action">{ACTION_LABELS[act.action] || act.action}</span>
+                          <span className="session-history-file">{filePath}</span>
+                        </div>
+                      );
+                    })}
                     {getSessionHistory(session.id, fileActivity).length === 0 && (
                       <div className="session-history-empty">No activity yet</div>
                     )}

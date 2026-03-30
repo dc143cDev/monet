@@ -63,7 +63,9 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
-  cleanupHooks();
+  // DO NOT call cleanupHooks() here — it removes hooks from settings.json,
+  // which breaks external CLI sessions that cache hooks at startup.
+  // Hooks are cleaned up and re-registered in autoRegisterHooks() instead.
   hookServer?.stop();
   jsonlWatcher?.stop();
   currentPanel?.dispose();
@@ -592,7 +594,7 @@ function autoRegisterHooks(port: number) {
 
     const hookUrl = `http://localhost:${port}/hook`;
 
-    // Check if hooks already point to current port (check url, not command)
+    // Check if hooks already point to current port
     const existingHooks = existing.hooks || {};
     const postToolUse = existingHooks.PostToolUse || [];
     const alreadyRegistered = postToolUse.some((entry: any) =>
@@ -604,24 +606,31 @@ function autoRegisterHooks(port: number) {
       return;
     }
 
-    // Clean stale hooks from previous sessions (dead ports) before registering
-    cleanupHooks();
-    // Re-read after cleanup
-    if (fs.existsSync(settingsPath)) {
-      existing = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+    // Remove only Monet's own stale hooks (old ports), preserve everything else
+    for (const key of ['PostToolUse', 'PreToolUse', 'SessionStart', 'SessionEnd']) {
+      if (existingHooks[key]) {
+        existingHooks[key] = existingHooks[key].filter((entry: any) =>
+          !entry.hooks?.some((h: any) =>
+            (h.url && h.url.includes('localhost')) ||
+            (h.command && h.command.includes('localhost') && h.command.includes('/hook'))
+          )
+        );
+        if (existingHooks[key].length === 0) delete existingHooks[key];
+      }
     }
 
-    // HTTP hooks — PostToolUse only (no PreToolUse: it blocks tool execution)
-    // Use '.*' matcher to capture all tools including Agent (needed for external
-    // CLI sessions that touch project files). The hook-server filters by project
-    // path internally, and timeout:1 ensures non-blocking observation.
-    const httpHook = [{ type: 'http', url: hookUrl, timeout: 1 }];
+    // Register both HTTP hook (VSCode Extension) and command hook (CLI).
+    // Claude Code CLI passes hook data via stdin (not $HOOK_DATA env var),
+    // so the command hook reads stdin with `cat` and pipes to curl.
+    const httpHook = { type: 'http' as const, url: hookUrl, timeout: 1 };
+    const cmdHook = { type: 'command' as const, command: `curl -sS -X POST ${hookUrl} -H 'Content-Type: application/json' -d @- > /dev/null 2>&1 || true`, timeout: 1 };
+    const hooks = [httpHook, cmdHook];
 
     existing.hooks = {
-      ...(existing.hooks || {}),
-      PostToolUse: [{ matcher: '.*', hooks: httpHook }],
-      SessionStart: [{ hooks: httpHook }],
-      SessionEnd: [{ hooks: httpHook }],
+      ...existingHooks,
+      PostToolUse: [{ matcher: '.*', hooks }],
+      SessionStart: [{ hooks }],
+      SessionEnd: [{ hooks }],
     };
 
     fs.writeFileSync(settingsPath, JSON.stringify(existing, null, 2));

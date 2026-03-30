@@ -297,14 +297,31 @@ export class HookServer {
         res.end('Not Found');
       });
 
-      this.server.listen(0, '127.0.0.1', () => {
+      // Use a fixed port so that external CLI sessions (which cache the hook URL
+      // at launch) continue to reach us after Reload Window. Falls back to random
+      // port if the preferred port is occupied by another process.
+      const PREFERRED_PORT = 48957;
+      this.server.listen(PREFERRED_PORT, '127.0.0.1', () => {
         const addr = this.server!.address();
         this._port = typeof addr === 'object' && addr ? addr.port : 0;
         console.log(`[Monet] Hook server listening on 127.0.0.1:${this._port}`);
         resolve(this._port);
       });
 
-      this.server.on('error', reject);
+      this.server.on('error', (err: any) => {
+        if (err.code === 'EADDRINUSE') {
+          // Preferred port busy — fall back to random port
+          console.log(`[Monet] Port ${PREFERRED_PORT} busy, using random port`);
+          this.server!.listen(0, '127.0.0.1', () => {
+            const addr = this.server!.address();
+            this._port = typeof addr === 'object' && addr ? addr.port : 0;
+            console.log(`[Monet] Hook server listening on 127.0.0.1:${this._port} (fallback)`);
+            resolve(this._port);
+          });
+        } else {
+          reject(err);
+        }
+      });
     });
   }
 
@@ -320,6 +337,11 @@ export class HookServer {
       this._externalSessions.add(event.session_id);
     }
     const isKnownExternal = this._externalSessions.has(event.session_id);
+
+    // Debug: log ALL events to file with full context
+    const _fs = require('fs');
+    _fs.appendFileSync('/tmp/monet-activity.log',
+      `${new Date().toISOString()} [HOOK] ${eventName} tool=${event.tool_name||'-'} cwdMatch=${cwdMatch} fileMatch=${fileMatch} isKnown=${isKnownExternal} sid=${event.session_id.slice(0,8)} cwd=${event.cwd||'NONE'} projPath=${this.projectPath||'NONE'} file_path=${event.tool_input?.file_path||'-'}\n`);
 
     if (eventName === 'SessionStart') {
       // Accept if cwd matches (local session)
@@ -343,7 +365,12 @@ export class HookServer {
     if (eventName === 'PostToolUse') {
       const activity = normalizeHookEvent(event, this.projectPath);
       if (activity) {
+        if (!cwdMatch) {
+          console.log(`[Monet] External activity: ${activity.action} files=[${activity.files.join(',')}] session=${activity.sessionId.slice(0, 8)}`);
+        }
         this.onActivity(activity);
+      } else if (!cwdMatch) {
+        console.log(`[Monet] External event DROPPED by normalizeHookEvent: tool=${event.tool_name}`);
       }
       // Permission tracking: resolve pending PreToolUse
       if (this.onPermission && event.tool_use_id) {

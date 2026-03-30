@@ -81,15 +81,84 @@ export class JsonlWatcher {
 
     if (!fs.existsSync(projectDir)) {
       this.watchForProjectDir(projectDir);
-      return;
+    } else {
+      this.watchDirectory(projectDir);
     }
 
-    this.watchDirectory(projectDir);
+    // Also watch for external sessions (other project dirs) that reference our files
+    this.watchExternalSessions();
   }
 
+  /**
+   * Watch ALL project directories for sessions that reference this project's files.
+   * Lightweight approach: only checks recently modified JSONL files, reads only first 4KB
+   * to detect project path references. Does NOT do full-file scanning.
+   * This catches pre-existing CLI sessions started before Monet, from any cwd.
+   */
+  private watchExternalSessions(): void {
+    if (!this.projectPath || !fs.existsSync(CLAUDE_DIR)) return;
+    const ownEncoded = this.encodeProjectPath(this.projectPath);
+
+    const scanExternalDir = (dirName: string) => {
+      if (dirName === ownEncoded) return; // skip own project (already watched)
+      const dir = path.join(CLAUDE_DIR, dirName);
+      const cutoff = Date.now() - 10 * 60 * 1000; // last 10 minutes
+
+      try {
+        const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'));
+        for (const file of files) {
+          const filePath = path.join(dir, file);
+          try {
+            const stat = fs.statSync(filePath);
+            if (stat.mtimeMs < cutoff) continue; // not recent
+            if (stat.size === 0) continue;
+
+            // Read first 4KB — enough to check if session references our project
+            const fd = fs.openSync(filePath, 'r');
+            const buf = Buffer.alloc(Math.min(4096, stat.size));
+            fs.readSync(fd, buf, 0, buf.length, 0);
+            fs.closeSync(fd);
+
+            if (buf.toString('utf-8').includes(this.projectPath)) {
+              // This session references our project — watch it
+              console.log(`[Monet] External session detected: ${file.replace('.jsonl','')} in ${dirName}`);
+              this.watchFile(filePath);
+            }
+          } catch { /* skip individual file errors */ }
+        }
+      } catch { /* skip directory errors */ }
+    };
+
+    // Initial scan of all existing project directories
+    try {
+      const entries = fs.readdirSync(CLAUDE_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          scanExternalDir(entry.name);
+        }
+      }
+    } catch { /* CLAUDE_DIR may not exist */ }
+
+    // Watch for new project directories (new CLI sessions from other cwds)
+    if (!this.dirWatcher) {
+      try {
+        this.dirWatcher = fs.watch(CLAUDE_DIR, (eventType, filename) => {
+          if (!filename) return;
+          const dirPath = path.join(CLAUDE_DIR, filename);
+          try {
+            if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
+              // New project directory — check after a short delay (files may still be written)
+              setTimeout(() => scanExternalDir(filename!), 2000);
+            }
+          } catch {}
+        });
+      } catch {}
+    }
+  }
+
+  /** @deprecated Use watchProject() instead — it now includes external session detection */
   watchAll(): void {
     if (!fs.existsSync(CLAUDE_DIR)) return;
-
     try {
       const entries = fs.readdirSync(CLAUDE_DIR, { withFileTypes: true });
       for (const entry of entries) {
@@ -97,18 +166,7 @@ export class JsonlWatcher {
           this.watchDirectory(path.join(CLAUDE_DIR, entry.name));
         }
       }
-
-      this.dirWatcher = fs.watch(CLAUDE_DIR, (eventType, filename) => {
-        if (eventType === 'rename' && filename) {
-          const dirPath = path.join(CLAUDE_DIR, filename);
-          if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
-            this.watchDirectory(dirPath);
-          }
-        }
-      });
-    } catch {
-      // ~/.claude/projects/ may not exist yet
-    }
+    } catch {}
   }
 
   /** Get current session metadata (for WebView initialization) */
@@ -316,15 +374,30 @@ export class JsonlWatcher {
             }
           }
 
-          if (!action) continue; // Unknown tool — skip
+          if (!action) action = 'read'; // Unknown tools (Agent, etc.) → generic action
 
           // Standard file extraction
           if (files.length === 0) {
             if (input?.file_path) files.push(String(input.file_path));
-            if (input?.path) files.push(String(input.path));
+            if (input?.path && String(input.path) !== '.' && String(input.path) !== './') files.push(String(input.path));
+          }
+
+          // Relativize absolute paths against project path
+          if (this.projectPath) {
+            const projPrefix = this.projectPath.replace(/\/+$/, '') + '/';
+            files = files.map(f => {
+              if (f.startsWith(projPrefix)) return f.slice(projPrefix.length);
+              if (f.startsWith('/')) return f.replace(/^\/+/, '');
+              return f;
+            }).filter(f => f.length > 0);
           }
 
           const eventTimestamp = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
+
+          // DEBUG: log to file for external session diagnosis
+          const _fs = require('fs');
+          _fs.appendFileSync('/tmp/monet-activity.log',
+            `${new Date().toISOString()} [JSONL] sid=${sessionId.slice(0,8)} tool=${toolName} action=${action} files=[${files.join(',')}] src=${filePath.slice(-40)}\n`);
 
           this.onActivity({
             sessionId,
