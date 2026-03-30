@@ -260,16 +260,6 @@ export class HookServer {
   async start(): Promise<number> {
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.writeHead(200);
-          res.end();
-          return;
-        }
-
         if (req.method === 'POST' && req.url === '/hook') {
           let body = '';
           req.on('data', (chunk: Buffer) => { body += chunk.toString(); });

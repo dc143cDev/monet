@@ -297,7 +297,12 @@ function handleFileContentRequest(filePath: string) {
   const workspacePath = getWorkspacePath();
   if (!workspacePath || !filePath) return;
   try {
-    const fullPath = path.join(workspacePath, filePath);
+    // Path traversal protection: ensure resolved path stays within workspace
+    const fullPath = path.resolve(workspacePath, filePath);
+    if (!fullPath.startsWith(workspacePath + path.sep) && fullPath !== workspacePath) {
+      console.warn('[Monet] Rejected path traversal attempt:', filePath);
+      return;
+    }
     const stat = fs.statSync(fullPath);
     const ext = path.extname(filePath).replace('.', '');
 
@@ -828,6 +833,8 @@ function getWebviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri): stri
       return `${attr}="${fileUri}"`;
     });
     html = html.replace(/ crossorigin/g, '');
+    // Note: 'unsafe-eval' required by PixiJS v8 WebGL shader compilation (new Function()).
+    // If removed, WebGL context creation may fail silently. Test after any CSP change.
     const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src ${webview.cspSource} 'unsafe-eval'; img-src ${webview.cspSource} data: blob:; font-src ${webview.cspSource}; worker-src ${webview.cspSource} blob:;`;
     html = html.replace('<head>', `<head>\n  <meta http-equiv="Content-Security-Policy" content="${csp}">`);
     return html;
