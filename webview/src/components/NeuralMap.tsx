@@ -39,6 +39,20 @@ export default function NeuralMap() {
   const [lassoMenu, setLassoMenu] = useState<{ x: number; y: number; nodes: string[] } | null>(null);
   const lassoActiveRef = useRef(false);
   const lassoStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lassoSelectedRef = useRef<Set<string>>(new Set()); // mirror of lassoSelected for event handlers
+
+  // Helper to clear lasso selection + ref + sprite highlights
+  const clearLassoSelection = () => {
+    setLassoMenu(null);
+    setLassoSelected(new Set());
+    lassoSelectedRef.current = new Set();
+    const st = stateRef.current;
+    if (st.nodeSprites) {
+      for (const [, sprite] of st.nodeSprites) {
+        sprite._lassoHighlight = false;
+      }
+    }
+  };
 
   // Activity tracking refs
   const activeNodes = useRef(new Map());
@@ -155,51 +169,90 @@ export default function NeuralMap() {
   useEffect(() => {
     if (!replayState?.active) return;
     const st = stateRef.current;
+    if (!st.nodeSprites || st.nodeSprites.size === 0) {
+      console.warn('[Monet] Replay: no nodeSprites — aborting');
+      return;
+    }
     const { startedAt, sessionId } = replayState;
-    let { events } = replayState;
+    const TOTAL_MS = 10000;
 
-    // Fallback: if JSONL events have no resolvable files, use live fileActivity
-    const hasResolvableFiles = events.some(ev => ev.files.some(f => resolveFile(f) !== null));
-    if (!hasResolvableFiles) {
+    // ── Resolve function: map file paths to existing nodeSprite keys ──
+    const projPath = useGraph.getState().projectPath;
+    const projPrefix = projPath ? projPath.replace(/\/+$/, '') + '/' : '';
+    function resolveFile(f: string): string | null {
+      if (!f || !st.nodeSprites) return null;
+      if (st.nodeSprites.has(f)) return f;
+      if (projPrefix && f.startsWith(projPrefix)) {
+        const rel = f.slice(projPrefix.length);
+        if (st.nodeSprites.has(rel)) return rel;
+      }
+      const stripped = f.replace(/^\/+/, '');
+      if (st.nodeSprites.has(stripped)) return stripped;
+      for (const key of st.nodeSprites.keys()) {
+        if (key.endsWith(f) || f.endsWith(key)) return key;
+      }
+      return null;
+    }
+
+    // ── Build playback schedule: pre-resolve files and assign uniform times ──
+    // Step 1: Collect source events (JSONL first, fall back to live fileActivity)
+    let sourceEvents = replayState.events;
+    const anyJsonlResolves = sourceEvents.some(ev => ev.files.some(f => resolveFile(f) !== null));
+    if (!anyJsonlResolves) {
       const liveActs = fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0);
       if (liveActs.length > 0) {
-        const TOTAL_MS = 10000;
-        const gap = Math.max(200, TOTAL_MS / liveActs.length);
-        events = liveActs.map((a, i) => ({
-          index: i,
-          action: a.action,
-          toolName: a.toolName,
-          files: a.files,
-          timestamp: a.timestamp,
-          playbackTime: Math.min(TOTAL_MS, i * gap),
+        sourceEvents = liveActs.map((a, i) => ({
+          index: i, action: a.action, toolName: a.toolName,
+          files: a.files, timestamp: a.timestamp, playbackTime: 0,
         }));
-        console.log(`[Monet] Replay: using ${events.length} live activities as fallback`);
+        console.log(`[Monet] Replay: using ${liveActs.length} live activities as fallback`);
       }
     }
 
-    if (!events || events.length === 0) return;
-    let raf: number;
-    let lastIdx = -1;
+    // Step 2: Pre-resolve each event, building a clean schedule (no store mutation)
+    type ScheduleEntry = { resolvedFile: string; action: string; playbackTime: number };
+    const schedule: ScheduleEntry[] = [];
+    let simLastFile: string | null = null;
+    for (const ev of sourceEvents) {
+      let resolved: string | null = null;
+      for (const f of ev.files) {
+        resolved = resolveFile(f);
+        if (resolved) break;
+      }
+      if (!resolved && simLastFile) resolved = simLastFile; // workerLastFile fallback
+      if (resolved) {
+        schedule.push({ resolvedFile: resolved, action: ev.action, playbackTime: 0 });
+        simLastFile = resolved;
+      }
+    }
 
+    // Step 3: Distribute playback times uniformly across 10s
+    if (schedule.length === 0) {
+      console.warn(`[Monet] Replay: 0 resolvable events out of ${sourceEvents.length} — nothing to play`);
+      setTimeout(() => useGraph.getState().stopReplay(), 500);
+      return;
+    }
+    const gap = TOTAL_MS / schedule.length;
+    for (let i = 0; i < schedule.length; i++) {
+      schedule[i].playbackTime = Math.min(TOTAL_MS - 100, i * gap);
+    }
+    console.log(`[Monet] Replay: ${schedule.length} events scheduled (from ${sourceEvents.length} source), gap=${gap.toFixed(0)}ms`);
+
+    // ── Clear the replay session's overlay ──
     const wcm = workerColorMap.current;
     const color = wcm.get(sessionId) || '#60a5fa';
-
-    // Clear only the replay session's animations — preserve other sessions
     for (const [nodeId, act] of activeNodes.current) {
       const sid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
       if (sid === sessionId) activeNodes.current.delete(nodeId);
     }
     workerTrails.current.delete(sessionId);
     workerLastFile.current.delete(sessionId);
-    // Ripples/particles are transient — safe to clear all
     ripples.current.length = 0;
     travelingParticles.current.length = 0;
-    // Reset glow only for nodes not owned by another session
     if (st.nodeSprites) {
-      for (const [nodeId, sprite] of st.nodeSprites) {
-        const act = activeNodes.current.get(nodeId);
+      for (const [, sprite] of st.nodeSprites) {
+        const act = activeNodes.current.get(sprite.node.id);
         if (!act) {
-          // No other session owns this node — reset glow
           sprite.glow.visible = false;
           sprite.glow.alpha = 0;
           sprite.teamRing.visible = false;
@@ -209,42 +262,16 @@ export default function NeuralMap() {
         }
       }
     }
-    // Clear trail graphics (remaining sessions' trails redraw next frame)
     if (st.trailGfx) st.trailGfx.clear();
 
-    // Build a resolve function: map file paths to existing nodeSprite keys
-    const projPath = useGraph.getState().projectPath;
-    const projPrefix = projPath ? projPath.replace(/\/+$/, '') + '/' : '';
-    function resolveFile(f: string): string | null {
-      if (!f || !st.nodeSprites) return null;
-      if (st.nodeSprites.has(f)) return f;
-      // Strip project path prefix (JSONL stores absolute paths)
-      if (projPrefix && f.startsWith(projPrefix)) {
-        const rel = f.slice(projPrefix.length);
-        if (st.nodeSprites.has(rel)) return rel;
-      }
-      // Try stripping leading slashes
-      const stripped = f.replace(/^\/+/, '');
-      if (st.nodeSprites.has(stripped)) return stripped;
-      // Try matching by filename suffix (last path segments)
-      for (const key of st.nodeSprites.keys()) {
-        if (key.endsWith(f) || f.endsWith(key)) return key;
-      }
-      return null;
-    }
-
-    // Debug: log events and resolution
-    const spriteKeys = st.nodeSprites ? Array.from(st.nodeSprites.keys()).slice(0, 5) : [];
-    console.log(`[Monet] Replay started: ${events.length} events, session=${sessionId}, spriteKeys sample:`, spriteKeys);
-    for (const ev of events.slice(0, 5)) {
-      const resolved = ev.files.map(f => ({ raw: f, resolved: resolveFile(f) }));
-      console.log(`[Monet] Replay event: ${ev.toolName} ${ev.action} files=`, resolved);
-    }
+    // ── Tick loop ──
+    let raf: number;
+    let lastIdx = -1;
 
     function tick() {
       const elapsed = Date.now() - startedAt;
-      if (elapsed >= 10000) {
-        // Clean up replay session's activeNodes so glows don't persist
+      if (elapsed >= TOTAL_MS) {
+        // Cleanup
         for (const [nodeId, act] of activeNodes.current) {
           if (act.taskId === sessionId || act.sessionId === sessionId || act.taskName === 'Replay') {
             activeNodes.current.delete(nodeId);
@@ -252,60 +279,43 @@ export default function NeuralMap() {
         }
         workerTrails.current.delete(sessionId);
         workerLastFile.current.delete(sessionId);
-        // Also clear ripples triggered during replay
         ripples.current.length = 0;
         useGraph.getState().stopReplay();
         return;
       }
-      for (let i = lastIdx + 1; i < events.length; i++) {
-        if (events[i].playbackTime <= elapsed) {
-          const ev = events[i];
+
+      // Process due events from schedule
+      for (let i = lastIdx + 1; i < schedule.length; i++) {
+        if (schedule[i].playbackTime <= elapsed) {
+          const entry = schedule[i];
           lastIdx = i;
-          // Resolve file paths to graph node IDs (same fallback chain as live)
-          const resolvedFiles: string[] = [];
-          for (const f of ev.files) {
-            const nodeId = resolveFile(f);
-            if (nodeId) resolvedFiles.push(nodeId);
-          }
-          // Fallback 1: previous event's file (workerLastFile)
-          if (resolvedFiles.length === 0) {
-            const prev = workerLastFile.current.get(sessionId);
-            if (prev && st.nodeSprites?.has(prev)) resolvedFiles.push(prev);
-          }
-          // No further fallback — skip unresolvable events (no ripple for random root nodes)
-          if (resolvedFiles.length === 0) continue;
-          // Trigger visual effects
-          for (const nodeId of resolvedFiles) {
-            activeNodes.current.set(nodeId, {
-              color,
-              intensity: ev.action === 'edit' || ev.action === 'write' ? 1.0 : 0.6,
-              timestamp: Date.now(),
-              lastSeenAt: Date.now(),
-              sessionId: sessionId,
-              taskId: sessionId,
-              taskName: 'Replay',
-              action: ev.action,
-              rivalSeverity: null,
-            });
-            ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
-          }
+          const nodeId = entry.resolvedFile;
+
+          // Glow + ripple
+          activeNodes.current.set(nodeId, {
+            color,
+            intensity: entry.action === 'edit' || entry.action === 'write' ? 1.0 : 0.6,
+            timestamp: Date.now(),
+            lastSeenAt: Date.now(),
+            sessionId, taskId: sessionId, taskName: 'Replay',
+            action: entry.action, rivalSeverity: null,
+          });
+          ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
+
           // Traveling particle + trail
-          const primaryNode = resolvedFiles[0];
-          if (primaryNode) {
-            const lastFile = workerLastFile.current.get(sessionId);
-            if (lastFile && lastFile !== primaryNode && st.nodeSprites?.has(lastFile)) {
-              travelingParticles.current.push({
-                fromId: lastFile, toId: primaryNode, color, startTime: Date.now(), duration: 500,
-              });
-            }
-            workerLastFile.current.set(sessionId, primaryNode);
-            let trail = workerTrails.current.get(sessionId);
-            if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
-            const lastEntry = trail[trail.length - 1];
-            if (!lastEntry || lastEntry.nodeId !== primaryNode) {
-              trail.push({ nodeId: primaryNode, addedAt: Date.now() });
-              if (trail.length > 30) trail.splice(0, trail.length - 30);
-            }
+          const lastFile = workerLastFile.current.get(sessionId);
+          if (lastFile && lastFile !== nodeId && st.nodeSprites?.has(lastFile)) {
+            travelingParticles.current.push({
+              fromId: lastFile, toId: nodeId, color, startTime: Date.now(), duration: 500,
+            });
+          }
+          workerLastFile.current.set(sessionId, nodeId);
+          let trail = workerTrails.current.get(sessionId);
+          if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
+          const lastEntry = trail[trail.length - 1];
+          if (!lastEntry || lastEntry.nodeId !== nodeId) {
+            trail.push({ nodeId, addedAt: Date.now() });
+            if (trail.length > 30) trail.splice(0, trail.length - 30);
           }
         } else break;
       }
@@ -867,7 +877,9 @@ export default function NeuralMap() {
       let worldStart = { x: 0, y: 0 };
 
       app.canvas.addEventListener('pointerdown', (e) => {
-        // Check if we hit a node
+        // Only handle left button (0) — right-click (2) should not start drag/lasso/pan
+        if (e.button !== 0) return;
+
         const cRect = app.canvas.getBoundingClientRect();
         const mx = e.clientX - cRect.left;
         const my = e.clientY - cRect.top;
@@ -875,11 +887,15 @@ export default function NeuralMap() {
         const hitNode = findNodeAt(st, worldPos.x, worldPos.y, 15);
 
         if (hitNode) {
+          // Cmd+click on a node → open file immediately
+          if (e.metaKey) {
+            openFile(hitNode.id);
+            return;
+          }
           // Start node drag — capture pointer so events continue even outside canvas
           st._draggingNode = hitNode;
           st._dragStarted = false;
           try { app.canvas.setPointerCapture(e.pointerId); } catch {}
-          // Send drag-start to Worker (or local simulation)
           const dragIdx = st._nodeIndex?.get(hitNode.id);
           if (st._simWorker && dragIdx != null) {
             st._simWorker.postMessage({ type: 'drag-start', nodeIndex: dragIdx, x: hitNode.x, y: hitNode.y });
@@ -888,14 +904,21 @@ export default function NeuralMap() {
           }
           hitNode.fx = hitNode.x;
           hitNode.fy = hitNode.y;
-        } else if (e.metaKey || e.ctrlKey) {
-          // Cmd+drag (or Ctrl+drag) → lasso mode
+        } else if (e.metaKey) {
+          // Cmd+drag on empty space → lasso mode (metaKey only, not ctrlKey — Ctrl+click is right-click on macOS)
           lassoActiveRef.current = true;
           lassoStartRef.current = { x: worldPos.x, y: worldPos.y };
           setLassoRect({ x1: worldPos.x, y1: worldPos.y, x2: worldPos.x, y2: worldPos.y });
           setLassoSelected(new Set());
+          lassoSelectedRef.current = new Set();
           setLassoMenu(null);
           setContextMenu(null);
+          // Clear previous lasso highlights
+          if (st.nodeSprites) {
+            for (const [, sprite] of st.nodeSprites) {
+              sprite._lassoHighlight = false;
+            }
+          }
         } else {
           // Start pan
           isPanning = true;
@@ -951,15 +974,12 @@ export default function NeuralMap() {
             }
           }
           setLassoSelected(selected);
+          lassoSelectedRef.current = selected;
 
-          // Highlight selected nodes via glow
+          // Set _lassoHighlight on sprites — effects.ts will respect this flag
           if (st.nodeSprites) {
             for (const [nodeId, sprite] of st.nodeSprites) {
-              if (selected.has(nodeId)) {
-                sprite.glow.visible = true;
-                sprite.glow.alpha = 0.6;
-                sprite.glow.tint = 0x3b82f6;
-              }
+              sprite._lassoHighlight = selected.has(nodeId);
             }
           }
           return;
@@ -1002,6 +1022,9 @@ export default function NeuralMap() {
         }
       });
 
+      // Declared before handlePointerUp so the closure can access it
+      let _lassoJustCompleted = false;
+
       const handlePointerUp = (e?: PointerEvent) => {
         if (st._draggingNode) {
           // Release pointer capture
@@ -1028,18 +1051,7 @@ export default function NeuralMap() {
           lassoStartRef.current = null;
           setLassoRect(null);
           _lassoJustCompleted = true; // Prevent click handler from immediately clearing selection
-          // If nodes were selected, keep selection + show context menu on right-click
-          // (don't auto-show menu — let user right-click to trigger it)
-          setLassoSelected(prev => {
-            if (prev.size > 0) {
-              // Mark selected sprites for persistent highlight
-              for (const nodeId of prev) {
-                const sprite = st.nodeSprites?.get(nodeId);
-                if (sprite) sprite._lassoHighlight = true;
-              }
-            }
-            return prev;
-          });
+          // _lassoHighlight was already set during drag (pointermove) — no need to re-set here
           return;
         }
         if (isPanning) {
@@ -1058,11 +1070,12 @@ export default function NeuralMap() {
       });
 
       // ── Click detection (for empty space click to deselect) ──
-      let _lassoJustCompleted = false;
       app.canvas.addEventListener('click', (e) => {
         if (st._dragStarted) return;
         // Skip the click event that fires immediately after lasso pointerup
         if (_lassoJustCompleted) { _lassoJustCompleted = false; return; }
+        // Ctrl+click on macOS = right-click → don't clear lasso (contextmenu will handle it)
+        if (e.ctrlKey) return;
         const cRect = app.canvas.getBoundingClientRect();
         const mx = e.clientX - cRect.left;
         const my = e.clientY - cRect.top;
@@ -1071,17 +1084,8 @@ export default function NeuralMap() {
         if (!node) {
           setSelectedNode(null);
           setContextMenu(null);
-          // Clear lasso selection when clicking empty space (not immediately after lasso)
-          setLassoMenu(null);
-          setLassoSelected(new Set());
-          // Also clear lasso glow from sprites
-          if (st.nodeSprites) {
-            for (const [, sprite] of st.nodeSprites) {
-              if (sprite._lassoHighlight) {
-                sprite._lassoHighlight = false;
-              }
-            }
-          }
+          // Clear lasso selection when clicking empty space
+          clearLassoSelection();
         }
       });
 
@@ -1104,27 +1108,25 @@ export default function NeuralMap() {
         const mx = e.clientX - cRect.left;
         const my = e.clientY - cRect.top;
 
-        // If lasso selection exists, show lasso context menu
-        setLassoSelected(prev => {
-          if (prev.size > 0) {
-            setLassoMenu({ x: mx, y: my, nodes: Array.from(prev) });
-            setContextMenu(null);
+        // Use ref to read current lasso selection (avoids nested setState)
+        const currentLasso = lassoSelectedRef.current;
+        if (currentLasso.size > 0) {
+          setLassoMenu({ x: mx, y: my, nodes: Array.from(currentLasso) });
+          setContextMenu(null);
+        } else {
+          // Single node context menu
+          const worldPos = world.toLocal({ x: mx, y: my });
+          const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
+          if (node) {
+            setContextMenu({ node, x: mx, y: my });
           } else {
-            // Single node context menu
-            const worldPos = world.toLocal({ x: mx, y: my });
-            const node = findNodeAt(st, worldPos.x, worldPos.y, 15);
-            if (node) {
-              setContextMenu({ node, x: mx, y: my });
-            } else {
-              setContextMenu(null);
-            }
-            setLassoMenu(null);
+            setContextMenu(null);
           }
-          return prev;
-        });
+          setLassoMenu(null);
+        }
       });
 
-      // ── Keyboard events: Escape to clear lasso, Cmd release cancels lasso ──
+      // ── Keyboard events: Escape to clear lasso ──
       const handleKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           // Clear lasso selection and menu
@@ -1132,29 +1134,19 @@ export default function NeuralMap() {
           lassoStartRef.current = null;
           setLassoRect(null);
           setLassoSelected(new Set());
+          lassoSelectedRef.current = new Set();
           setLassoMenu(null);
-          // Reset glow on all nodes
+          // Reset lasso glow on all nodes
           if (st.nodeSprites) {
             for (const [, sprite] of st.nodeSprites) {
-              // Only reset lasso-glow; organic breathing will re-set if needed
-              sprite.glow.tint = 0xffffff;
+              sprite._lassoHighlight = false;
             }
           }
         }
       };
-      const handleKeyUp = (e: KeyboardEvent) => {
-        if (e.key === 'Meta' || e.key === 'Control') {
-          // Cancel in-progress lasso when Cmd/Ctrl is released
-          if (lassoActiveRef.current) {
-            lassoActiveRef.current = false;
-            lassoStartRef.current = null;
-            setLassoRect(null);
-            setLassoSelected(new Set());
-          }
-        }
-      };
+      // Note: no keyup handler for Meta/Control — lasso completes on pointerup,
+      // releasing Cmd should NOT clear the selection. User clears via Escape or empty-space click.
       window.addEventListener('keydown', handleKeyDown);
-      window.addEventListener('keyup', handleKeyUp);
 
       // Bridge mutable refs into stateRef for frame access
       st._activeNodesRef = activeNodes;
@@ -1346,7 +1338,6 @@ export default function NeuralMap() {
       destroyed = true;
       st.destroyed = true;
       window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
       if (st._visibilityHandler) document.removeEventListener('visibilitychange', st._visibilityHandler);
       if (st._ro) st._ro.disconnect();
       if (st._simWorker) { st._simWorker.terminate(); st._simWorker = null; }
@@ -1764,25 +1755,21 @@ export default function NeuralMap() {
           </div>
           <button className="context-menu-item" onClick={() => {
             navigator.clipboard.writeText(lassoMenu.nodes.join('\n'));
-            setLassoMenu(null);
-            setLassoSelected(new Set());
+            clearLassoSelection();
           }}>Copy Paths</button>
           <button className="context-menu-item" onClick={() => {
             const ctx = lassoMenu.nodes.map(p => `@${p}`).join('\n');
             navigator.clipboard.writeText(ctx);
-            setLassoMenu(null);
-            setLassoSelected(new Set());
+            clearLassoSelection();
           }}>Copy as Context</button>
           <button className="context-menu-item" onClick={() => {
             for (const path of lassoMenu.nodes) {
               openFile(path);
             }
-            setLassoMenu(null);
-            setLassoSelected(new Set());
+            clearLassoSelection();
           }}>Open All</button>
           <button className="context-menu-item" onClick={() => {
-            setLassoMenu(null);
-            setLassoSelected(new Set());
+            clearLassoSelection();
           }}>Cancel</button>
         </div>
       )}

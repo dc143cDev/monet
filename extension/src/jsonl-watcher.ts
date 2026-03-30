@@ -390,11 +390,6 @@ export class JsonlWatcher {
 
           const eventTimestamp = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
 
-          // DEBUG: log to file for external session diagnosis
-          const _fs = require('fs');
-          _fs.appendFileSync('/tmp/monet-activity.log',
-            `${new Date().toISOString()} [JSONL] sid=${sessionId.slice(0,8)} tool=${toolName} action=${action} files=[${files.join(',')}] src=${filePath.slice(-40)}\n`);
-
           this.onActivity({
             sessionId,
             taskId: sessionId,

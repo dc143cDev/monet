@@ -72,6 +72,7 @@ function updateNodeVisuals(
 
   // Pre-build breatheMap: Map<nodeId, {color, isThinking, period}> — O(sessions) once
   const breatheMap = new Map<string, { color: string; isThinking: boolean; period: number }>();
+  const replaySessionId = storeState.replayState?.active ? storeState.replayState.sessionId : null;
   {
     const wlf = st._workerLastFileRef?.current;
     const wcm = st._workerColorMapRef?.current;
@@ -84,6 +85,7 @@ function updateNodeVisuals(
         for (const [sId, session] of sessionsMap) {
           if (!(session as any).isActive) continue;
           if (hiddenSet?.has(sId)) continue; // skip hidden sessions
+          if (sId === replaySessionId) continue; // skip replaying session — replay engine handles its own effects
           const lastHB = heartbeats[sId] || 0;
           const isAlive = (now - lastHB) < 8000;
           const isThinking = !!thinkingWorkers[sId];

@@ -338,11 +338,6 @@ export class HookServer {
     }
     const isKnownExternal = this._externalSessions.has(event.session_id);
 
-    // Debug: log ALL events to file with full context
-    const _fs = require('fs');
-    _fs.appendFileSync('/tmp/monet-activity.log',
-      `${new Date().toISOString()} [HOOK] ${eventName} tool=${event.tool_name||'-'} cwdMatch=${cwdMatch} fileMatch=${fileMatch} isKnown=${isKnownExternal} sid=${event.session_id.slice(0,8)} cwd=${event.cwd||'NONE'} projPath=${this.projectPath||'NONE'} file_path=${event.tool_input?.file_path||'-'}\n`);
-
     if (eventName === 'SessionStart') {
       // Accept if cwd matches (local session)
       if (cwdMatch && event.cwd) {
