@@ -488,6 +488,7 @@ export function initBridge(): () => void {
         store.setFileContent((msg.data as any).filePath, msg.data as any);
         break;
       case 'replay-data':
+        console.log('[Monet] replay-data received:', (msg.data as any)?.events?.length, 'events, session:', (msg.data as any)?.sessionId);
         store.setReplayData(msg.data as any);
         break;
     }

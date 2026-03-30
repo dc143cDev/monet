@@ -169,6 +169,12 @@ export default function NeuralMap() {
   useEffect(() => {
     if (!replayState?.active) return;
     const st = stateRef.current;
+    console.log('[Monet] Replay useEffect triggered:', {
+      sessionId: replayState.sessionId,
+      eventCount: replayState.events?.length,
+      nodeSpritesSize: st.nodeSprites?.size,
+      startedAt: replayState.startedAt,
+    });
     if (!st.nodeSprites || st.nodeSprites.size === 0) {
       console.warn('[Monet] Replay: no nodeSprites — aborting');
       return;
@@ -198,6 +204,12 @@ export default function NeuralMap() {
     // Step 1: Collect source events (JSONL first, fall back to live fileActivity)
     let sourceEvents = replayState.events;
     const anyJsonlResolves = sourceEvents.some(ev => ev.files.some(f => resolveFile(f) !== null));
+    // Debug: sample first 3 events and their resolution
+    for (const ev of sourceEvents.slice(0, 3)) {
+      const resolved = ev.files.map(f => ({ raw: f, resolved: resolveFile(f) }));
+      console.log('[Monet] Replay sample event:', ev.toolName, ev.files, '→', resolved);
+    }
+    console.log('[Monet] Replay anyJsonlResolves:', anyJsonlResolves, 'sourceEvents:', sourceEvents.length);
     if (!anyJsonlResolves) {
       const liveActs = fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0);
       if (liveActs.length > 0) {
