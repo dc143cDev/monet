@@ -102,6 +102,7 @@ export interface SessionInfo {
   subAgents: SubAgentInfo[];   // sub-agents spawned by this session
   color?: string;              // assigned session color (hex)
   lastActivity?: number;       // timestamp of last seen activity
+  isAnswering?: boolean;       // true when Claude is generating final answer (no tool use)
   // Phase 2: token/cost
   tokenUsage?: TokenUsage;
   estimatedCost?: number;      // USD

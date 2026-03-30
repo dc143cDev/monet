@@ -83,6 +83,7 @@ export interface SessionInfo {
   subAgents: SubAgentInfo[];
   color?: string;
   lastActivity?: number;
+  isAnswering?: boolean;
   tokenUsage?: TokenUsage;
   estimatedCost?: number;
 }
@@ -302,6 +303,7 @@ export const useGraph = create<GraphStore>((set, get) => ({
         permissionMode: session.permissionMode || existing.permissionMode,
         subAgents: session.subAgents.length > 0 ? session.subAgents : existing.subAgents,
         lastActivity: session.lastActivity || existing.lastActivity,
+        isAnswering: session.isAnswering ?? existing.isAnswering,
         tokenUsage: session.tokenUsage || existing.tokenUsage,
         estimatedCost: session.estimatedCost ?? existing.estimatedCost,
       });
@@ -429,7 +431,31 @@ export const useGraph = create<GraphStore>((set, get) => ({
   }),
 
   startReplay: (sessionId) => {
-    postToExtension({ type: 'request-replay', sessionId });
+    // Build replay data directly from live fileActivity (no extension round-trip)
+    const state = get();
+    const activities = state.fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0);
+    if (activities.length === 0) {
+      // Fallback: try extension for JSONL history
+      postToExtension({ type: 'request-replay', sessionId });
+      return;
+    }
+    const events = activities.map((a, i) => ({
+      index: i,
+      action: a.action as string,
+      toolName: a.toolName,
+      files: [...a.files],
+      timestamp: a.timestamp,
+      playbackTime: 0,
+    }));
+    set({
+      replayState: {
+        active: true,
+        sessionId,
+        events,
+        currentEventIndex: -1,
+        startedAt: Date.now(),
+      },
+    });
   },
 
   setReplayData: (data) => set({

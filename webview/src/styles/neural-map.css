@@ -416,6 +416,31 @@ body {
   color: var(--text-primary, #f4f4f5);
 }
 
+/* ── Session context menu ── */
+.session-context-menu {
+  background: rgba(24, 24, 27, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 4px 0;
+  min-width: 140px;
+  backdrop-filter: blur(12px);
+  pointer-events: auto;
+}
+
+/* ── Answering state glow ── */
+.session-card.session-answering {
+  box-shadow:
+    0 0 8px 2px color-mix(in srgb, var(--session-color) 30%, transparent),
+    0 0 20px 4px color-mix(in srgb, var(--session-color) 15%, transparent);
+}
+.session-card.session-answering .session-status-icon.status-answering {
+  animation: answer-pulse 1.5s ease-in-out infinite;
+}
+@keyframes answer-pulse {
+  0%, 100% { opacity: 0.7; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
 /* ── Expanded card ── */
 .session-card.session-expanded {
   min-width: 240px;

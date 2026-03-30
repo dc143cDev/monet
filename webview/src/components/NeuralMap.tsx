@@ -165,28 +165,18 @@ export default function NeuralMap() {
     }
   }, [editConflicts]);
 
-  // ── Replay engine — tick in animation frame ──
+  // ── Replay engine — setInterval approach (simple, no RAF timing issues) ──
   useEffect(() => {
     if (!replayState?.active) return;
     const st = stateRef.current;
-    console.log('[Monet] Replay useEffect triggered:', {
-      sessionId: replayState.sessionId,
-      eventCount: replayState.events?.length,
-      nodeSpritesSize: st.nodeSprites?.size,
-      startedAt: replayState.startedAt,
-    });
-    if (!st.nodeSprites || st.nodeSprites.size === 0) {
-      console.warn('[Monet] Replay: no nodeSprites — aborting');
-      return;
-    }
-    const { startedAt, sessionId } = replayState;
-    const TOTAL_MS = 10000;
+    if (!st.nodeSprites || st.nodeSprites.size === 0) return;
+    const { sessionId } = replayState;
 
-    // ── Resolve function: map file paths to existing nodeSprite keys ──
+    // Resolve file path → nodeSprite key
     const projPath = useGraph.getState().projectPath;
     const projPrefix = projPath ? projPath.replace(/\/+$/, '') + '/' : '';
-    function resolveFile(f: string): string | null {
-      if (!f || !st.nodeSprites) return null;
+    function resolve(f: string): string | null {
+      if (!f) return null;
       if (st.nodeSprites.has(f)) return f;
       if (projPrefix && f.startsWith(projPrefix)) {
         const rel = f.slice(projPrefix.length);
@@ -195,99 +185,68 @@ export default function NeuralMap() {
       const stripped = f.replace(/^\/+/, '');
       if (st.nodeSprites.has(stripped)) return stripped;
       for (const key of st.nodeSprites.keys()) {
-        if (key.endsWith(f) || f.endsWith(key)) return key;
+        if (f.endsWith(key) || key.endsWith(f)) return key;
       }
       return null;
     }
 
-    // ── Build playback schedule: pre-resolve files and assign uniform times ──
-    // Step 1: Collect source events (JSONL first, fall back to live fileActivity)
-    let sourceEvents = replayState.events;
-    const anyJsonlResolves = sourceEvents.some(ev => ev.files.some(f => resolveFile(f) !== null));
-    // Debug: sample first 3 events and their resolution
-    for (const ev of sourceEvents.slice(0, 3)) {
-      const resolved = ev.files.map(f => ({ raw: f, resolved: resolveFile(f) }));
-      console.log('[Monet] Replay sample event:', ev.toolName, ev.files, '→', resolved);
-    }
-    console.log('[Monet] Replay anyJsonlResolves:', anyJsonlResolves, 'sourceEvents:', sourceEvents.length);
-    if (!anyJsonlResolves) {
-      const liveActs = fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0);
-      if (liveActs.length > 0) {
-        sourceEvents = liveActs.map((a, i) => ({
-          index: i, action: a.action, toolName: a.toolName,
-          files: a.files, timestamp: a.timestamp, playbackTime: 0,
-        }));
-        console.log(`[Monet] Replay: using ${liveActs.length} live activities as fallback`);
-      }
-    }
+    // Build schedule: resolve every event's file, keep only animatable ones
+    const sourceEvents = replayState.events.length > 0
+      ? replayState.events
+      : fileActivity.filter(a => a.sessionId === sessionId && a.files.length > 0)
+          .map((a, i) => ({ index: i, action: a.action, toolName: a.toolName, files: a.files, timestamp: a.timestamp, playbackTime: 0 }));
 
-    // Step 2: Pre-resolve each event, building a clean schedule (no store mutation)
-    type ScheduleEntry = { resolvedFile: string; action: string; playbackTime: number };
-    const schedule: ScheduleEntry[] = [];
-    let simLastFile: string | null = null;
+    const schedule: Array<{ nodeId: string; action: string }> = [];
+    let lastResolved: string | null = null;
     for (const ev of sourceEvents) {
-      let resolved: string | null = null;
-      for (const f of ev.files) {
-        resolved = resolveFile(f);
-        if (resolved) break;
-      }
-      if (!resolved && simLastFile) resolved = simLastFile; // workerLastFile fallback
-      if (resolved) {
-        schedule.push({ resolvedFile: resolved, action: ev.action, playbackTime: 0 });
-        simLastFile = resolved;
-      }
+      let nodeId: string | null = null;
+      for (const f of ev.files) { nodeId = resolve(f); if (nodeId) break; }
+      if (!nodeId && lastResolved) nodeId = lastResolved;
+      if (nodeId) { schedule.push({ nodeId, action: ev.action || 'read' }); lastResolved = nodeId; }
     }
 
-    // Step 3: Distribute playback times uniformly across 10s
     if (schedule.length === 0) {
-      console.warn(`[Monet] Replay: 0 resolvable events out of ${sourceEvents.length} — nothing to play`);
-      setTimeout(() => useGraph.getState().stopReplay(), 500);
+      console.warn('[Monet] Replay: 0 resolvable events');
+      useGraph.getState().stopReplay();
       return;
     }
-    const gap = TOTAL_MS / schedule.length;
-    for (let i = 0; i < schedule.length; i++) {
-      schedule[i].playbackTime = Math.min(TOTAL_MS - 100, i * gap);
-    }
-    console.log(`[Monet] Replay: ${schedule.length} events scheduled (from ${sourceEvents.length} source), gap=${gap.toFixed(0)}ms`);
+    console.log(`[Monet] Replay: ${schedule.length} events from ${sourceEvents.length} source`);
 
-    // ── Clear the replay session's overlay ──
+    // Clear THIS session's overlays only (preserve other sessions)
     const wcm = workerColorMap.current;
     const color = wcm.get(sessionId) || '#60a5fa';
-    for (const [nodeId, act] of activeNodes.current) {
-      const sid = act.sessionId || (act.taskId?.includes(':') ? act.taskId.split(':')[0] : act.taskId);
-      if (sid === sessionId) activeNodes.current.delete(nodeId);
+    const sessionNodeIds = new Set<string>();
+    for (const [nid, act] of activeNodes.current) {
+      const sid = act.sessionId || act.taskId;
+      if (sid === sessionId) sessionNodeIds.add(nid);
     }
+    for (const nid of sessionNodeIds) activeNodes.current.delete(nid);
     workerTrails.current.delete(sessionId);
     workerLastFile.current.delete(sessionId);
-    ripples.current.length = 0;
-    travelingParticles.current.length = 0;
-    if (st.nodeSprites) {
-      for (const [, sprite] of st.nodeSprites) {
-        const act = activeNodes.current.get(sprite.node.id);
-        if (!act) {
-          sprite.glow.visible = false;
-          sprite.glow.alpha = 0;
-          sprite.teamRing.visible = false;
-          sprite.teamRing.alpha = 0;
-          sprite.rivalRing.visible = false;
-          sprite.commitRing.visible = false;
-        }
+    // Reset glow ONLY on nodes that belonged to this session (and aren't claimed by another)
+    for (const nid of sessionNodeIds) {
+      if (activeNodes.current.has(nid)) continue; // another session owns it
+      const sprite = st.nodeSprites.get(nid);
+      if (sprite) {
+        sprite.glow.visible = false;
+        sprite.glow.alpha = 0;
+        sprite.teamRing.visible = false;
+        sprite.teamRing.alpha = 0;
+        sprite.rivalRing.visible = false;
+        sprite.commitRing.visible = false;
       }
     }
     if (st.trailGfx) st.trailGfx.clear();
 
-    // ── Tick loop ──
-    let raf: number;
-    let lastIdx = -1;
-
-    function tick() {
-      const elapsed = Date.now() - startedAt;
-      if (elapsed >= TOTAL_MS) {
+    // Simple interval: fire one event at a time
+    let idx = 0;
+    const intervalMs = Math.max(80, 10000 / schedule.length);
+    const timer = setInterval(() => {
+      if (idx >= schedule.length) {
+        clearInterval(timer);
         // Cleanup
-        for (const [nodeId, act] of activeNodes.current) {
-          if (act.taskId === sessionId || act.sessionId === sessionId || act.taskName === 'Replay') {
-            activeNodes.current.delete(nodeId);
-          }
+        for (const [nid, act] of activeNodes.current) {
+          if (act.taskId === sessionId || act.taskName === 'Replay') activeNodes.current.delete(nid);
         }
         workerTrails.current.delete(sessionId);
         workerLastFile.current.delete(sessionId);
@@ -296,45 +255,35 @@ export default function NeuralMap() {
         return;
       }
 
-      // Process due events from schedule
-      for (let i = lastIdx + 1; i < schedule.length; i++) {
-        if (schedule[i].playbackTime <= elapsed) {
-          const entry = schedule[i];
-          lastIdx = i;
-          const nodeId = entry.resolvedFile;
+      const entry = schedule[idx++];
+      const nodeId = entry.nodeId;
 
-          // Glow + ripple
-          activeNodes.current.set(nodeId, {
-            color,
-            intensity: entry.action === 'edit' || entry.action === 'write' ? 1.0 : 0.6,
-            timestamp: Date.now(),
-            lastSeenAt: Date.now(),
-            sessionId, taskId: sessionId, taskName: 'Replay',
-            action: entry.action, rivalSeverity: null,
-          });
-          ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
+      // Apply glow + ripple
+      activeNodes.current.set(nodeId, {
+        color, intensity: entry.action === 'edit' || entry.action === 'write' ? 1.0 : 0.6,
+        timestamp: Date.now(), lastSeenAt: Date.now(),
+        sessionId, taskId: sessionId, taskName: 'Replay',
+        action: entry.action, rivalSeverity: null,
+      });
+      ripples.current.push({ nodeId, color, startTime: Date.now(), maxRadius: 20 });
 
-          // Traveling particle + trail
-          const lastFile = workerLastFile.current.get(sessionId);
-          if (lastFile && lastFile !== nodeId && st.nodeSprites?.has(lastFile)) {
-            travelingParticles.current.push({
-              fromId: lastFile, toId: nodeId, color, startTime: Date.now(), duration: 500,
-            });
-          }
-          workerLastFile.current.set(sessionId, nodeId);
-          let trail = workerTrails.current.get(sessionId);
-          if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
-          const lastEntry = trail[trail.length - 1];
-          if (!lastEntry || lastEntry.nodeId !== nodeId) {
-            trail.push({ nodeId, addedAt: Date.now() });
-            if (trail.length > 30) trail.splice(0, trail.length - 30);
-          }
-        } else break;
+      // Traveling particle between consecutive nodes
+      const prev = workerLastFile.current.get(sessionId);
+      if (prev && prev !== nodeId && st.nodeSprites?.has(prev)) {
+        travelingParticles.current.push({ fromId: prev, toId: nodeId, color, startTime: Date.now(), duration: 400 });
       }
-      raf = requestAnimationFrame(tick);
-    }
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+      workerLastFile.current.set(sessionId, nodeId);
+
+      // Trail
+      let trail = workerTrails.current.get(sessionId);
+      if (!trail) { trail = []; workerTrails.current.set(sessionId, trail); }
+      if (!trail.length || trail[trail.length - 1].nodeId !== nodeId) {
+        trail.push({ nodeId, addedAt: Date.now() });
+        if (trail.length > 30) trail.shift();
+      }
+    }, intervalMs);
+
+    return () => clearInterval(timer);
   }, [replayState?.active, replayState?.startedAt]);
 
   // ── File activity processing — unified matching ──
@@ -1057,13 +1006,25 @@ export default function NeuralMap() {
           st._draggingNode = null;
           st._dragStarted = false;
         }
-        // Lasso complete
+        // Lasso complete — apply glow directly on selected nodes
         if (lassoActiveRef.current) {
           lassoActiveRef.current = false;
           lassoStartRef.current = null;
           setLassoRect(null);
-          _lassoJustCompleted = true; // Prevent click handler from immediately clearing selection
-          // _lassoHighlight was already set during drag (pointermove) — no need to re-set here
+          _lassoJustCompleted = true;
+          const sel = lassoSelectedRef.current;
+          if (sel.size > 0 && st.nodeSprites) {
+            for (const nodeId of sel) {
+              const sprite = st.nodeSprites.get(nodeId);
+              if (sprite) {
+                sprite._lassoHighlight = true;
+                sprite.glow.visible = true;
+                sprite.glow.tint = 0x3b82f6;
+                sprite.glow.alpha = 0.6;
+                sprite.glow.scale.set((sprite.nodeR * 3) / (st.sharedTextures?.texSize || 64));
+              }
+            }
+          }
           return;
         }
         if (isPanning) {
@@ -1330,7 +1291,7 @@ export default function NeuralMap() {
           } else {
             updateLabelsOnly(st);
           }
-        } else if (simActive || hasEffects || isHoverAnimating() || st._entranceActive || st._clustersDirty || st._linksDirty) {
+        } else if (simActive || hasEffects || isHoverAnimating() || st._entranceActive || st._clustersDirty || st._linksDirty || st._storeSnapshot?.replayState?.active) {
           updateFrame(st);
         }
       });

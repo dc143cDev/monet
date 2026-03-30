@@ -47,6 +47,7 @@ interface SessionMeta {
   lastActivity: number;
   dirty: boolean;  // needs to be sent to WebView
   tokenUsage: TokenUsage;
+  isAnswering: boolean; // true when generating final answer (end_turn with text, no tool_use)
 }
 
 export class JsonlWatcher {
@@ -344,6 +345,19 @@ export class JsonlWatcher {
       }
 
       meta.lastActivity = Date.now();
+
+      // Detect answering state: stop_reason='end_turn' with text but no tool_use
+      const stopReason = msg.message.stop_reason;
+      if (Array.isArray(msg.message.content)) {
+        const hasText = msg.message.content.some((b: any) => b.type === 'text' && b.text?.length > 0);
+        const hasTool = msg.message.content.some((b: any) => b.type === 'tool_use');
+        if (stopReason === 'end_turn' && hasText && !hasTool) {
+          if (!meta.isAnswering) { meta.isAnswering = true; meta.dirty = true; }
+        } else if (hasTool) {
+          // Tool use resets answering state (back to working)
+          if (meta.isAnswering) { meta.isAnswering = false; meta.dirty = true; }
+        }
+      }
     }
 
     // ── Tool use → FileActivity ──
@@ -467,6 +481,7 @@ export class JsonlWatcher {
         lastActivity: Date.now(),
         dirty: true,
         tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
+        isAnswering: false,
       });
     }
     return this.sessionMeta.get(sessionId)!;
@@ -484,6 +499,7 @@ export class JsonlWatcher {
       permissionMode: meta.permissionMode,
       subAgents: Array.from(meta.subAgents.values()),
       lastActivity: meta.lastActivity,
+      isAnswering: meta.isAnswering,
       tokenUsage: totalTok > 0 ? { ...meta.tokenUsage } : undefined,
       estimatedCost: totalTok > 0 ? computeCost(meta.tokenUsage, meta.model) : undefined,
     };

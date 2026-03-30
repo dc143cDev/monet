@@ -139,7 +139,7 @@ function updateNodeVisuals(
       const sid = activity.sessionId || (activity.taskId?.includes(':') ? activity.taskId.split(':')[0] : activity.taskId);
       if (sid && hiddenSet.has(sid)) activity = undefined;
     }
-    const isHot = !!activity || sprite.glow.alpha > 0.01 || sprite._fadeIn || sprite._fadeOut || node.id === hId;
+    const isHot = !!activity || sprite.glow.alpha > 0.01 || sprite._fadeIn || sprite._fadeOut || node.id === hId || sprite._lassoHighlight;
 
     sprite.container.position.set(node.x, node.y);
 
@@ -251,11 +251,11 @@ function updateNodeVisuals(
       const curCS = sprite.circle.scale.x;
       sprite.circle.scale.set(curCS + (targetCircleScale - curCS) * glowLerp);
     } else if (sprite._lassoHighlight) {
-      // Keep lasso selection glow visible
+      // Lasso selection glow — immediate, no lerp
       sprite.glow.visible = true;
       sprite.glow.tint = 0x3b82f6;
-      sprite.glow.alpha += (0.5 - sprite.glow.alpha) * 0.1;
-      const lassoScale = (sprite.nodeR * 2.5) / (st.sharedTextures?.texSize || 64);
+      sprite.glow.alpha = 0.55;
+      const lassoScale = (sprite.nodeR * 2.8) / (st.sharedTextures?.texSize || 64);
       sprite.glow.scale.set(lassoScale);
     } else {
       if (sprite.glow.alpha > 0.01) {

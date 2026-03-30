@@ -101,9 +101,19 @@ const ICON_STOP = (
   </svg>
 );
 
-function getStatusIcon(action: string | null, isThinking: boolean, isActive: boolean, hasPermissionAlert?: boolean): React.ReactNode {
+const ICON_ANSWERING = (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 3h12v8H6l-3 2.5V11H2z"/>
+    <circle cx="5.5" cy="7" r="0.6" fill="currentColor" stroke="none"/>
+    <circle cx="8" cy="7" r="0.6" fill="currentColor" stroke="none"/>
+    <circle cx="10.5" cy="7" r="0.6" fill="currentColor" stroke="none"/>
+  </svg>
+);
+
+function getStatusIcon(action: string | null, isThinking: boolean, isActive: boolean, hasPermissionAlert?: boolean, isAnswering?: boolean): React.ReactNode {
   if (hasPermissionAlert) return ICON_PERMISSION;
   if (!isActive) return ICON_ENDED;
+  if (isAnswering) return ICON_ANSWERING;
   if (isThinking) return ICON_THINKING;
   if (!action) return ICON_SPARKLE;
   switch (action) {
@@ -185,6 +195,7 @@ export default function SessionCards() {
 
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(new Set());
   const [dismissedSessions, setDismissedSessions] = useState<Set<string>>(new Set());
+  const [cardContextMenu, setCardContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // Force re-render every 2s for elapsed time
@@ -193,6 +204,14 @@ export default function SessionCards() {
     const t = setInterval(() => setTick(n => n + 1), 2000);
     return () => clearInterval(t);
   }, []);
+
+  // Close context menu on outside click
+  useEffect(() => {
+    if (!cardContextMenu) return;
+    const close = () => setCardContextMenu(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [cardContextMenu]);
 
   // Auto-dismiss ended sessions after 10 seconds
   useEffect(() => {
@@ -318,21 +337,27 @@ export default function SessionCards() {
           const conflictCount = editConflicts.filter(c => c.sessions.includes(session.id)).length;
           const isReplaying = replayState?.active && replayState.sessionId === session.id;
           const isHidden = hiddenSessions.has(session.id);
+          const isAnswering = !!session.isAnswering;
 
           return (
             <div
               key={session.id}
-              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''} ${hasPermission ? 'session-permission-waiting' : ''} ${isHidden ? 'session-hidden' : ''}`}
+              className={`session-card ${!session.isActive ? 'session-ended' : ''} ${isFocused ? 'session-focused' : ''} ${isExpanded ? 'session-expanded' : ''} ${hasPermission ? 'session-permission-waiting' : ''} ${isHidden ? 'session-hidden' : ''} ${isAnswering ? 'session-answering' : ''}`}
               style={{ '--session-color': color } as React.CSSProperties}
               onMouseEnter={() => handleMouseEnter(session.id)}
               onMouseLeave={() => handleMouseLeave(session.id)}
               onClick={() => handleClick(session.id)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCardContextMenu({ id: session.id, x: e.clientX, y: e.clientY });
+              }}
               onWheel={handleCardWheel}
             >
               {/* Header: status icon + name + close/status */}
               <div className="session-card-header">
-                <span className="session-status-icon" style={{ '--session-color': color } as React.CSSProperties}>
-                  {getStatusIcon(lastAct?.action || null, isThinking, session.isActive, hasPermission)}
+                <span className={`session-status-icon ${isAnswering ? 'status-answering' : ''}`} style={{ '--session-color': color } as React.CSSProperties}>
+                  {getStatusIcon(lastAct?.action || null, isThinking, session.isActive, hasPermission, isAnswering)}
                 </span>
                 <div className="session-card-title">
                   <span className="session-name">
@@ -474,6 +499,22 @@ export default function SessionCards() {
           );
         })}
       </div>
+
+      {/* Session card context menu */}
+      {cardContextMenu && (
+        <div className="session-context-menu" style={{
+          position: 'fixed',
+          left: cardContextMenu.x,
+          top: cardContextMenu.y,
+          zIndex: 300,
+        }} onClick={(e) => e.stopPropagation()}>
+          <button className="context-menu-item" onClick={() => {
+            handleDismiss({ stopPropagation: () => {} } as any, cardContextMenu.id);
+            setCardContextMenu(null);
+          }}>Delete Session Card</button>
+          <button className="context-menu-item" onClick={() => setCardContextMenu(null)}>Cancel</button>
+        </div>
+      )}
     </div>
   );
 }
