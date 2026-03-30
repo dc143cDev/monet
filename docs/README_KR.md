@@ -18,8 +18,7 @@
 > 노드 그래프 기반의 프로젝트 파일 뷰어. 클로드 코드의 모든 활동을 실시간으로 추적합니다.
 > 설치 후 설정 없이, Neural Map 윈도우를 여는 것만으로 동작합니다.
 
-<!-- TODO: 노드 그래프 움직이는 GIF -->
-![Neural Map Demo](assets/demo.gif)
+<video src="https://github.com/user-attachments/assets/de0eac8e-f581-440c-99fe-5ee00145aaa9" autoplay loop muted playsinline width="100%"></video>
 
 Monet은 워크스페이스 내의 **모든 Claude Code 세션**을 감지합니다.
 VSCode Extension이든, 터미널 CLI이든, 데스크톱 앱이든 — 당신의 프로젝트 파일을 만지는 Claude라면 전부 잡아냅니다.

@@ -18,8 +18,7 @@
 > A node-graph project file viewer that tracks all Claude Code activity in real time.
 > Install, open the Neural Map window, and it just works. No configuration needed.
 
-<!-- TODO: animated GIF of Neural Map -->
-![Neural Map Demo](docs/assets/demo.gif)
+<video src="https://github.com/user-attachments/assets/de0eac8e-f581-440c-99fe-5ee00145aaa9" autoplay loop muted playsinline width="100%"></video>
 
 Monet detects **every Claude Code session** touching your workspace.
 VSCode Extension, terminal CLI, desktop app — if a Claude is reading or editing your project files, Monet sees it.

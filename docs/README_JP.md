@@ -18,8 +18,7 @@
 > ノードグラフベースのプロジェクトファイルビューア。Claude Codeのすべての活動をリアルタイムで追跡します。
 > インストール後、設定不要。Neural Mapウィンドウを開くだけで動作します。
 
-<!-- TODO: Neural Map アニメーションGIF -->
-![Neural Map Demo](assets/demo.gif)
+<video src="https://github.com/user-attachments/assets/de0eac8e-f581-440c-99fe-5ee00145aaa9" autoplay loop muted playsinline width="100%"></video>
 
 Monetはワークスペース内の**すべてのClaude Codeセッション**を検知します。
 VSCode Extension、ターミナルCLI、デスクトップアプリ — あなたのプロジェクトファイルに触れるClaudeは、すべてキャッチします。
